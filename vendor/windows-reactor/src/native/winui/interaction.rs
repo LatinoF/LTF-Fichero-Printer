@@ -947,6 +947,18 @@ pub(super) fn caret_to_end(field: &ITextBox, text: &str) -> windows_core::Result
     Ok(())
 }
 
+thread_local! {
+    static PAGE: RefCell<Option<windows_core::Weak<UIElement>>> = const { RefCell::new(None) };
+}
+
+/// Gives the focus to the page itself. Without it, the focus of a button that
+/// is about to go or to be disabled moves to any other control.
+pub fn focus_page() {
+    if let Some(page) = PAGE.with_borrow(|page| page.as_ref().and_then(|page| page.upgrade())) {
+        let _ = page.Focus(FocusState::Pointer);
+    }
+}
+
 /// Report the back button of the mouse, which no control handles itself.
 fn watch_back_button(element: &UIElement) -> windows_core::Result<()> {
     let revoker = element.PointerPressed(|sender, args| {
@@ -2137,6 +2149,9 @@ pub(super) fn apply_hint(element: &FrameworkElement, id: &str) {
         return;
     }
     if let Some(key) = id.strip_prefix("scroll-") {
+        if let Ok(page) = element.cast::<UIElement>().and_then(|page| page.downgrade()) {
+            PAGE.with_borrow_mut(|current| *current = Some(page));
+        }
         let _ = keep_scroll_position(element, key);
         return;
     }

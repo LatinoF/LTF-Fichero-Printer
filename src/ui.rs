@@ -106,6 +106,8 @@ pub enum Message {
     Cut,
     Paste,
     Nudge(i32, i32),
+    /// The same as a click on a button, but by a key.
+    Shortcut(Box<Message>),
     Undo,
     Redo,
     /// Area and position of the pointer in it, not a number when it is let go.
@@ -518,6 +520,7 @@ impl MainWindow {
     fn handle(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
             Message::Nothing => {}
+            Message::Shortcut(message) => self.handle(*message, context),
 
             Message::Make(name) => {
                 let style = label::Style::default();
@@ -592,6 +595,11 @@ impl MainWindow {
                 }
             }
             Message::Select(None) if self.draft.is_some() => self.handle(Message::CancelDraft, context),
+            Message::Select(Some(id)) if self.draft.as_ref().is_some_and(|draft| !draft.visible) => {
+                self.draft = None;
+                self.editor.select(Some(id));
+                self.redraw();
+            }
             // These are for what is on the label.
             Message::Select(_)
             | Message::Duplicate
@@ -1004,6 +1012,17 @@ impl Component for MainWindow {
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        // These remove or disable the control that was used for them.
+        let leaves = |message: &Message| {
+            matches!(message, Message::Select(_) | Message::Remove(_) | Message::AddDraft | Message::CancelDraft)
+        };
+        if match &message {
+            Message::Shortcut(message) => leaves(message),
+            Message::Undo | Message::Redo | Message::Reorder(_) => true,
+            message => leaves(message),
+        } {
+            focus_page();
+        }
         self.handle(message, context);
         self.expire_status(context);
         window_state::accept_files(self.page == Page::Editor);
@@ -1023,12 +1042,12 @@ impl Component for MainWindow {
                 return false;
             }
             let message = shortcut(key, held(VK_CONTROL), held(VK_SHIFT), focused);
-            message.is_some_and(|message| pressed.call(message))
+            message.is_some_and(|message| pressed.call(Message::Shortcut(Box::new(message))))
         });
         context.on_window_size(context.callback(Message::WindowResized));
         context.window_visuals(
             WindowVisuals::new()
-                .client_size(960.0, 600.0)
+                .client_size(1200.0, 720.0)
                 .constraints(WindowConstraints {
                     min_width: Some(760.0),
                     min_height: Some(480.0),
@@ -1058,6 +1077,7 @@ impl Component for MainWindow {
             )
         });
 
+        let editing_page = self.page == Page::Editor;
         let content = ScrollViewer::new()
             .automation_id(format!("scroll-{}", self.page.tag()))
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
@@ -1066,9 +1086,25 @@ impl Component for MainWindow {
                 // Transparent instead of empty, so clicks on free space register.
                 Border::new()
                     .background(Color::transparent())
-                    .padding(layout::CONTENT_PADDING)
+                    .padding(if editing_page {
+                        let side = layout::CONTENT_PADDING;
+                        Thickness::new(side, side, side, widgets::CARD_GAP)
+                    } else {
+                        Thickness::uniform(layout::CONTENT_PADDING)
+                    })
                     .content(self.page_view(context)),
             );
+        // Below the part that scrolls, so it is always there.
+        let bar = Border::new().grid_row(1).content(if editing_page {
+            Border::new()
+                .margin(Thickness::new(layout::CONTENT_PADDING, 0.0, layout::CONTENT_PADDING, 20.0))
+                .content(self.print_bar(context))
+        } else {
+            View::empty()
+        });
+        let content = Grid::new()
+            .rows([GridLength::STAR, GridLength::Auto])
+            .children((Border::new().grid_row(0).content(content), bar));
 
         let settings_active = self.page == Page::Settings;
         let footer = Button::new()

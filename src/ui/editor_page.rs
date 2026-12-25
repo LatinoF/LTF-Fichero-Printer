@@ -8,6 +8,10 @@ use crate::{editor, label::*};
 
 /// Width of the card with the properties.
 const PANEL: f64 = 266.0;
+/// Width of the column with the layers.
+const LAYERS: f64 = 196.0;
+/// Least width for three columns; with less, the layers are below the label.
+const THREE_COLUMNS: f64 = 960.0;
 /// Space around the label in its card.
 const AROUND: f64 = 16.0;
 
@@ -78,10 +82,20 @@ impl MainWindow {
         (12.0 / self.label_scale()).ceil() as i32
     }
 
+    fn three_columns(&self) -> bool {
+        self.content_width() >= THREE_COLUMNS
+    }
+
+    /// Width of the column with the label.
+    fn label_column(&self) -> f64 {
+        let layers = if self.three_columns() { LAYERS + CARD_GAP } else { 0.0 };
+        self.content_width() - PANEL - CARD_GAP - layers
+    }
+
     /// Pixels of the screen for each dot of the label: whole ones, as otherwise
     /// some dots look larger than others.
     pub(super) fn label_pixels(&self) -> i32 {
-        let width = self.content_width() - PANEL - CARD_GAP - AROUND * 2.0 - 2.0;
+        let width = self.label_column() - AROUND * 2.0 - 2.0;
         ((width * self.screen_scale / f64::from(WIDTH)) as i32).clamp(1, 8)
     }
 
@@ -90,20 +104,12 @@ impl MainWindow {
         f64::from(self.label_pixels()) / self.screen_scale
     }
 
+    /// Every part has its own place: what can be added, the layers, the label,
+    /// the settings of one thing, and below all of it `print_bar`.
     pub(super) fn editor_page(&self, ctx: &Ctx) -> View {
-        let active = self.active();
-        let status = if self.status.is_empty() { self.printer_note() } else { self.status.clone() };
         let header = split_row(
-            page_header("Editor", &status),
-            horizontal(
-                4.0,
-                vec![
-                    key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), false, Message::Undo),
-                    key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), false, Message::Redo),
-                    icon_button(ctx, Icon::Add, "New label", !self.editor.label.is_empty(), false, Message::NewLabel),
-                    self.print_controls(ctx),
-                ],
-            ),
+            page_header("Editor", &self.status),
+            command(ctx, Icon::Add, "New label", None, !self.editor.label.is_empty(), Message::NewLabel),
         );
         let tools = [
             ("Text", Icon::Text, 26.0),
@@ -116,13 +122,13 @@ impl MainWindow {
         ]
         .map(|(id, icon, text)| Tab { id, label: id.into(), name: format!("New {id}"), icon, text });
         let making = self.draft.as_ref().map_or("", |draft| draft.tool);
-        let tools = tab_bar(ctx, &tools, making, self.content_width(), Message::Make, self.is_dark, false);
-        let below = match &self.draft {
-            Some(draft) => self.draft_card(ctx, draft),
-            None => self.layers_card(ctx),
-        };
-        let below = StackPanel::new().keyed_children([KeyedView::new(u64::from(self.draft.is_some()), below)]);
-        let left = stack(vec![self.label_card(), below]);
+        let word = layout::text_width(26.0);
+        let tools = tab_bar(ctx, &tools, making, self.content_width() - word - 12.0, Message::Make, self.is_dark, false);
+        let tools = Grid::new()
+            .columns([GridLength::Pixel(word), GridLength::STAR])
+            .column_spacing(12.0)
+            .children((cell(0, middle("Add")), cell(1, tools)));
+        let active = self.active();
         let selected = active.item();
         let label = &self.editor.label.id;
         // Built anew for each item, so no field shows the value of another.
@@ -135,48 +141,41 @@ impl MainWindow {
             key,
             match selected {
                 Some(item) => self.item_panel(ctx, item),
-                None => self.label_panel(ctx),
+                None => self.no_item_panel(),
             },
         )]);
-        stack(vec![
-            header,
-            tools,
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Pixel(PANEL)])
-                .column_spacing(CARD_GAP)
-                .children((
-                    Border::new().grid_column(0).vertical_alignment(VerticalAlignment::Top).content(left),
-                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(panel),
-                )),
-        ])
-    }
-
-    /// What to do with something new: nothing of it is on the label yet.
-    fn draft_card(&self, ctx: &Ctx, draft: &Draft) -> View {
-        let note = match draft.tool {
-            _ if draft.visible => "This is a preview. Move it, resize it, and change its settings, then add it.",
-            "Text" => "Write the text and choose its style on the right.",
-            "Date" => "Choose on the right how the date is written.",
-            "Symbol" => "Choose a symbol on the right.",
-            "QR code" => "Enter a link or text on the right.",
-            "Barcode" => "Enter the number or text on the right.",
-            "Shape" => "Choose a shape on the right.",
-            _ => "Nothing to see with these settings.",
+        // The same three cards in both arrangements, so no field is built anew.
+        let wide = self.three_columns();
+        let part = |column: i32, row: i32, rows: i32, content: View| {
+            Border::new()
+                .grid_column(column)
+                .grid_row(row)
+                .grid_row_span(rows)
+                .vertical_alignment(VerticalAlignment::Top)
+                .content(content)
         };
-        let actions = horizontal(
-            8.0,
-            vec![
-                command(ctx, Icon::Cancel, "Cancel", None, true, Message::CancelDraft),
-                command(ctx, Icon::Add, "Add to label", Some(ButtonStyle::Accent), draft.visible, Message::AddDraft),
-            ],
-        );
-        let title = middle(format!("New {}", if draft.tool == "QR code" { "QR code".into() } else { draft.tool.to_lowercase() }))
-            .font_weight(FontWeight::SEMI_BOLD);
-        card(split_row(stack_spaced(2.0, vec![title.into(), dim(note)]), actions))
+        let (layers, label, settings) = if wide { ((0, 0), 1, 2) } else { ((0, 1), 0, 1) };
+        let columns = if wide {
+            vec![GridLength::Pixel(LAYERS), GridLength::STAR, GridLength::Pixel(PANEL)]
+        } else {
+            vec![GridLength::STAR, GridLength::Pixel(PANEL)]
+        };
+        let rows = if wide { vec![GridLength::Auto] } else { vec![GridLength::Auto, GridLength::STAR] };
+        let parts = Grid::new()
+            .columns(columns)
+            .rows(rows)
+            .column_spacing(CARD_GAP)
+            .row_spacing(CARD_GAP)
+            .children((
+                part(layers.0, layers.1, 1, self.layers_card(ctx)),
+                part(label, 0, 1, self.label_card(ctx)),
+                part(settings, 0, if wide { 1 } else { 2 }, panel),
+            ));
+        stack(vec![header, tools, parts])
     }
 
     /// The label, on which items are selected, moved, and resized.
-    fn label_card(&self) -> View {
+    fn label_card(&self, ctx: &Ctx) -> View {
         let scale = self.label_scale();
         let place = |area: Area, content: Border| {
             content
@@ -228,14 +227,31 @@ impl MainWindow {
                 .background(Color::transparent())
                 .content(View::empty()),
         );
-        card(
-            Border::new()
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .content(paper(&self.preview, f64::from(WIDTH) * scale, layers)),
-        )
+        let paper = Border::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .content(paper(&self.preview, f64::from(WIDTH) * scale, layers));
+        let (label, active) = (&self.editor.label, self.active());
+        let name = StackPanel::new().keyed_children([KeyedView::new(
+            label.id.clone(),
+            TextBox::new()
+                .automation_name("Name of the label")
+                .placeholder_text(if label.is_empty() { "Name of the label".into() } else { label.title() })
+                .text(label.name.as_str())
+                .on_text_changed(ctx.callback(Message::Rename))
+                .tooltip("Name of the label"),
+        )]);
+        let steps = horizontal(
+            4.0,
+            vec![
+                key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), false, Message::Undo),
+                key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), false, Message::Redo),
+            ],
+        );
+        card(stack_spaced(16.0, vec![split_row(name, steps), paper]))
     }
 
-    fn print_controls(&self, ctx: &Ctx) -> View {
+    /// All about printing, always visible at the bottom of the window.
+    pub(super) fn print_bar(&self, ctx: &Ctx) -> View {
         let state = &self.state.printer;
         let action = if state.is_printing() {
             command(ctx, Icon::Cancel, "Stop", None, true, Message::CancelPrint)
@@ -252,42 +268,45 @@ impl MainWindow {
             .maximum(99.0)
             .value(f64::from(self.copies))
             .on_value_changed(ctx.callback(Message::Copies));
-        horizontal(10.0, vec![Border::new().width(4.0).content(View::empty()), middle("Copies").into(), copies.into(), action])
+        let name = self.settings.printer.as_ref().map_or("Printer", |printer| printer.name.as_str());
+        let controls = horizontal(10.0, vec![middle("Copies").into(), copies.into(), action]);
+        setting_with_note(name, &self.printer_note(), controls)
     }
 
-    fn label_panel(&self, ctx: &Ctx) -> View {
-        let label = &self.editor.label;
-        let name = named(
-            "Name of the label",
-            text_field("Name of the label", &label.title(), &label.name, ctx.callback(Message::Rename)),
-        );
-        let mut parts = vec![name];
-        if !label.is_empty() {
-            parts.push(dim("Select something on the label to change it."));
-        }
-        card(stack_spaced(12.0, parts))
+    fn no_item_panel(&self) -> View {
+        let note = if self.editor.label.is_empty() {
+            "Choose above what to add, or drag a picture here."
+        } else {
+            "Select something on the label or in the layers to change it."
+        };
+        card(stack_spaced(6.0, vec![card_title("Settings"), dim(note)]))
     }
 
     /// Everything on the label, the one in front first.
     fn layers_card(&self, ctx: &Ctx) -> View {
         let items = &self.editor.label.items;
-        if items.is_empty() {
-            return card(dim("The label is empty. Choose something from the bar above, or drag a picture here."));
-        }
-        let one = self.editor.selected.is_some();
+        // While something new is made, it is not one of them yet.
+        let free = self.draft.is_none();
+        let one = free && self.editor.selected.is_some();
         let header = split_row(
             middle("Layers").font_weight(FontWeight::SEMI_BOLD).into(),
             horizontal(
                 0.0,
                 vec![
-                    icon_button(ctx, Icon::Forward, "Move forward", self.editor.can_reorder(true), false, Message::Reorder(true)),
-                    icon_button(ctx, Icon::Backward, "Move backward", self.editor.can_reorder(false), false, Message::Reorder(false)),
+                    icon_button(ctx, Icon::Forward, "Move forward", free && self.editor.can_reorder(true), false, Message::Reorder(true)),
+                    icon_button(ctx, Icon::Backward, "Move backward", free && self.editor.can_reorder(false), false, Message::Reorder(false)),
                     key_button(ctx, Icon::Copy, "Duplicate", "Ctrl+D", one, false, Message::Duplicate),
                 ],
             ),
         );
+        if items.is_empty() {
+            return card(stack_spaced(6.0, vec![header, dim("Nothing on the label yet.")]));
+        }
+        // Nothing that can be seen already is lost by a click on a layer.
+        let can_select = self.draft.as_ref().is_none_or(|draft| !draft.visible);
+        let column = if self.three_columns() { LAYERS } else { self.label_column() };
         let rows = items.iter().rev().map(|item| {
-            let active = self.editor.selected == Some(item.id);
+            let active = free && self.editor.selected == Some(item.id);
             let icon = match item.kind {
                 Kind::Text { .. } => Icon::Text,
                 Kind::Date { .. } => Icon::Calendar,
@@ -311,18 +330,30 @@ impl MainWindow {
                 .style(if active { ButtonStyle::Accent } else { ButtonStyle::Subtle })
                 .automation_name(format!("Select {name}{}", if active { ", selected" } else { "" }))
                 .height(32.0)
+                .is_enabled(can_select)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Left)
                 .on_click(ctx.message(Message::Select(Some(item.id))))
-                .content(padded_xy(8.0, 0.0, horizontal(10.0, vec![small_icon(icon), middle(text).max_width(300.0).into()])));
-            let delete = key_button(ctx, Icon::Delete, &format!("Delete {name}"), "Del", true, false, Message::Remove(item.id));
+                .content(padded_xy(8.0, 0.0, horizontal(10.0, vec![small_icon(icon), middle(text).max_width(column - 114.0).into()])));
+            let delete = key_button(ctx, Icon::Delete, &format!("Delete {name}"), "Del", free, false, Message::Remove(item.id));
             // A new one for each state, as an existing icon keeps its color.
             KeyedView::new(
                 format!("{}-{active}", item.id),
                 Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(2.0).children((cell(0, select), cell(1, delete))),
             )
         });
+        // Many of them scroll by themselves, so the label stays in sight.
+        const MOST: usize = 9;
         let rows = StackPanel::new().spacing(2.0).keyed_children(rows);
+        let rows = if items.len() > MOST {
+            ScrollViewer::new()
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                .max_height(MOST as f64 * 34.0)
+                .content(rows)
+        } else {
+            rows
+        };
         card(stack_spaced(6.0, vec![header, rows]))
     }
 
@@ -351,11 +382,37 @@ impl MainWindow {
         // With a name each: when a line comes or goes, the controls below it must
         // stay the same ones. New ones report their value as a change, which can
         // bring the line back, and so on without end.
-        let mut parts = vec![("name", middle(item.kind.name()).font_weight(FontWeight::SEMI_BOLD).into())];
+        let title = match (&self.draft, item.kind.name()) {
+            (None, name) => name.to_owned(),
+            (_, "QR code") => "New QR code".into(),
+            (_, name) => format!("New {}", name.to_lowercase()),
+        };
+        let mut parts = vec![("name", card_title(title))];
         if !self.item_problem.is_empty() {
             parts.push(("problem", dim(self.item_problem)));
         }
-        let finish = |parts: Vec<(&'static str, View)>| {
+        // Something new is confirmed right below its settings.
+        let finish = |mut parts: Vec<(&'static str, View)>| {
+            if let Some(draft) = &self.draft {
+                let action = |column: i32, icon: Icon, name: &str, main: bool, enabled: bool, message: Message| {
+                    Border::new().grid_column(column).content(
+                        Button::new()
+                            .style(accent_if(main))
+                            .is_enabled(enabled)
+                            .automation_name(name)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .on_click(ctx.message(message))
+                            .content(horizontal(8.0, vec![small_icon(icon), middle(name).into()])),
+                    )
+                };
+                parts.push(("confirm", Grid::new()
+                    .columns([GridLength::STAR, GridLength::STAR])
+                    .column_spacing(8.0)
+                    .children((
+                        action(0, Icon::Cancel, "Cancel", false, true, Message::CancelDraft),
+                        action(1, Icon::Add, "Add", true, draft.visible, Message::AddDraft),
+                    ))));
+            }
             card(
                 StackPanel::new()
                     .spacing(12.0)
@@ -525,6 +582,11 @@ impl MainWindow {
 /// The looks of a picture, with their names.
 pub(super) const LOOKS: [(Look, &str); 3] =
     [(Look::Drawing, "Drawing"), (Look::Photo, "Photo"), (Look::Solid, "Solid")];
+
+/// Title of a card, as high as the ones with buttons beside it.
+fn card_title(title: impl Into<String>) -> View {
+    Border::new().height(32.0).content(middle(title).font_weight(FontWeight::SEMI_BOLD))
+}
 
 const PAPER: Color = Color::rgb(255, 255, 255);
 

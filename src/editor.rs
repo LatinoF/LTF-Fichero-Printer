@@ -172,7 +172,9 @@ impl Editor {
     }
 
     /// Takes over the label with the new item, as one step.
-    pub fn accept(&mut self, new: Self) {
+    pub fn accept(&mut self, mut new: Self) {
+        // It can have been given a name meanwhile.
+        new.label.name.clone_from(&self.label.name);
         let before = std::mem::replace(&mut self.label, new.label);
         self.remember(before);
         self.select(new.only);
@@ -557,8 +559,11 @@ mod tests {
         }
         assert_eq!((new.selected, new.label.items[0].area.x, new.label.items[1].area.x), (Some(2), 40, 130));
         assert!(editor.label == before);
+        editor.rename("Name".into());
         editor.accept(new);
+        assert_eq!(editor.label.name, "Name");
         assert_eq!((editor.selected, editor.label.items.len()), (Some(2), 2));
+        editor.undo();
         editor.undo();
         assert!(editor.label == before);
         editor.select(None);

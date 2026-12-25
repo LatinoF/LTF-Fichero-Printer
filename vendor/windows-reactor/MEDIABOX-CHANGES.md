@@ -18,3 +18,4 @@ To update, copy the new crate version here and repeat these changes.
 - `src/native/winui/interaction.rs`: an element with the hint `follow-track-KEY` also reports the end of a drag, with a position that is not a number.
 - `src/native/winui/interaction.rs`: `on_key` reports every key before the controls get it, with what has the focus, and can keep it from them. A new text in the field in use leaves the caret at its end (`caret_to_end`, called in `generated.rs`).
 - `src/native/winui/interaction.rs`: an element with the automation id `focus` gets the focus as soon as it is shown.
+- `src/native/winui/interaction.rs`: `focus_page` gives the focus to the element with the hint `scroll-KEY`.

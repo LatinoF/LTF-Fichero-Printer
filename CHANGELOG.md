@@ -1,3 +1,8 @@
+## v1.1.2 - 2026-12-26
+- **Type:** patch
+- **Description:** New layout of the editor: layers, label, and settings have a column each, and printing has its own bar at the bottom.
+- **Notes:** Layers stay visible while something new is made, and Cancel and Add are below its settings. The name, undo, and redo are with the label.
+
 ## v1.1.1 - 2026-12-26
 - **Type:** patch
 - **Description:** Reworked editor: something new is set up with a preview before it is added, settings have their own column, layers are below the label, and Print is at the top.
