@@ -4,7 +4,7 @@ use crate::{
     bluetooth::{self, Device},
     editor::{Change, Editor},
     fonts, instance,
-    label::{self, Kind, Label},
+    label::{self, Item, Kind, Label},
     layout, library,
     link::{self, Command, State},
     picture,
@@ -13,10 +13,12 @@ use crate::{
     settings::{self, AppSettings},
     startup, text, window_state,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 
 // Generated: every library has the same icons, not all of them in use.
 #[allow(dead_code)]
@@ -88,11 +90,22 @@ pub enum Message {
     /// A new picture, or another one for this item.
     ChoosePicture(Option<u64>),
     PictureChosen(Option<u64>, Option<Result<Arc<str>, String>>),
+    /// Files that were dragged onto the page.
+    Dropped(Vec<PathBuf>),
+    PicturesDropped(Vec<Result<Arc<str>, String>>),
     Edit(u64, Change),
     Rename(String),
-    Select(u64),
+    Select(Option<u64>),
     Duplicate,
-    Remove,
+    Remove(u64),
+    /// One step to the front, or to the back.
+    Reorder(bool),
+    /// What a key does to the selected item.
+    Delete,
+    Copy,
+    Cut,
+    Paste,
+    Nudge(i32, i32),
     Undo,
     Redo,
     /// Area and position of the pointer in it, not a number when it is let go.
@@ -179,6 +192,8 @@ pub struct MainWindow {
     update_known: bool,
 
     editor: Editor,
+    /// Copied with the keyboard, for this label or another one.
+    copied: Option<Item>,
     /// The dots of the label, for the screen.
     preview: EncodedImage,
     /// The label has something to print.
@@ -215,6 +230,31 @@ impl Saved {
         let picture = EncodedImage::new(raster::draw(&label).png(2));
         Self { label, picture }
     }
+}
+
+/// What a key does in the editor. Text fields keep what they need for writing,
+/// and other controls the arrows.
+fn shortcut(key: i32, control: bool, shift: bool, focused: Focused) -> Option<Message> {
+    let writing = focused == Focused::Text;
+    let step = if shift { 8 } else { 1 };
+    Some(match (key, control) {
+        (0x5a, true) if shift => Message::Redo,
+        (0x5a, true) => Message::Undo,
+        (0x59, true) => Message::Redo,
+        (0x44, true) => Message::Duplicate,
+        (0x1b, false) => Message::Select(None),
+        _ if writing => return None,
+        (0x43, true) => Message::Copy,
+        (0x58, true) => Message::Cut,
+        (0x56, true) => Message::Paste,
+        (0x2e | 0x08, false) => Message::Delete,
+        _ if focused == Focused::Control => return None,
+        (0x25, false) => Message::Nudge(-step, 0),
+        (0x26, false) => Message::Nudge(0, -step),
+        (0x27, false) => Message::Nudge(step, 0),
+        (0x28, false) => Message::Nudge(0, step),
+        _ => return None,
+    })
 }
 
 const NO_FILE: &str = "The label could not be saved";
@@ -273,10 +313,15 @@ impl MainWindow {
     }
 
     fn connect(&mut self, context: &ComponentContext<Self>) {
-        let sender = context.sender();
-        let attached = window_state::attach(move |state| {
-            sender.send(Message::State(state));
-        });
+        let (sender, files) = (context.sender(), context.sender());
+        let attached = window_state::attach(
+            move |state| {
+                sender.send(Message::State(state));
+            },
+            move |dropped| {
+                files.send(Message::Dropped(dropped));
+            },
+        );
         self.background = if attached { link::background() as isize } else { 0 };
         if self.background != 0 {
             self.check_printer();
@@ -443,6 +488,16 @@ impl MainWindow {
                     self.label_changed(context);
                 }
             },
+            Message::Dropped(files) => {
+                context.spawn_background(move |_| {
+                    Message::PicturesDropped(files.iter().map(|file| picture::import(file)).collect())
+                });
+            }
+            Message::PicturesDropped(pictures) => {
+                for picture in pictures {
+                    self.handle(Message::PictureChosen(None, Some(picture)), context);
+                }
+            }
             Message::Edit(id, change) => {
                 if self.editor.change(id, change) {
                     self.label_changed(context);
@@ -454,16 +509,45 @@ impl MainWindow {
                 }
             }
             Message::Select(id) => {
-                self.editor.select(Some(id));
+                self.editor.select(id);
                 self.find_problem();
             }
             Message::Duplicate => {
                 self.editor.duplicate();
                 self.label_changed(context);
             }
-            Message::Remove => {
-                self.editor.remove();
+            Message::Remove(id) => {
+                self.editor.remove(id);
                 self.label_changed(context);
+            }
+            Message::Reorder(forward) => {
+                self.editor.reorder(forward);
+                self.label_changed(context);
+            }
+            Message::Delete => {
+                if let Some(id) = self.editor.selected {
+                    self.handle(Message::Remove(id), context);
+                }
+            }
+            Message::Copy => {
+                if let Some(item) = self.editor.item() {
+                    self.copied = Some(item.clone());
+                }
+            }
+            Message::Cut => {
+                self.handle(Message::Copy, context);
+                self.handle(Message::Delete, context);
+            }
+            Message::Paste => {
+                if let Some(item) = self.copied.clone() {
+                    self.editor.paste(item);
+                    self.label_changed(context);
+                }
+            }
+            Message::Nudge(dx, dy) => {
+                if let Some(id) = self.editor.selected {
+                    self.handle(Message::Edit(id, Change::Move(dx, dy)), context);
+                }
             }
             Message::Undo => {
                 self.editor.undo();
@@ -476,10 +560,11 @@ impl MainWindow {
             Message::Pointer((_, x, y)) => {
                 if x.is_nan() {
                     self.editor.release();
+                    self.find_problem();
                     return;
                 }
                 let at = |part: f64, size: i32| (part * f64::from(size)).round() as i32;
-                let reach = (12.0 / self.label_scale()).ceil() as i32;
+                let reach = self.reach();
                 if self.editor.pointer(at(x, label::WIDTH), at(y, label::HEIGHT), reach) {
                     self.label_changed(context);
                 } else {
@@ -783,6 +868,7 @@ impl Component for MainWindow {
             background: 0,
             update_known: false,
             editor,
+            copied: None,
             preview: EncodedImage::from_static(&[]),
             has_ink: false,
             item_problem: "",
@@ -803,6 +889,7 @@ impl Component for MainWindow {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         self.handle(message, context);
         self.expire_status(context);
+        window_state::accept_files(self.page == Page::Editor);
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
@@ -811,6 +898,16 @@ impl Component for MainWindow {
         if self.color_pick.is_none() {
             on_followed(context.callback(Message::Pointer));
         }
+        let (editing, pressed) = (self.page == Page::Editor && self.color_pick.is_none(), context.callback(|message| message));
+        on_key(move |key, focused| {
+            let held = |key| unsafe { GetKeyState(i32::from(key)) } < 0;
+            // Alt Gr counts as Ctrl and Alt, and writes signs.
+            if !editing || held(VK_MENU) {
+                return false;
+            }
+            let message = shortcut(key, held(VK_CONTROL), held(VK_SHIFT), focused);
+            message.is_some_and(|message| pressed.call(message))
+        });
         context.on_window_size(context.callback(Message::WindowResized));
         context.window_visuals(
             WindowVisuals::new()
@@ -919,6 +1016,32 @@ impl Component for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_do_what_the_focus_allows() {
+        let is = |key, control, shift, focused, wanted: &str| {
+            let found = match shortcut(key, control, shift, focused) {
+                Some(Message::Undo) => "undo",
+                Some(Message::Redo) => "redo",
+                Some(Message::Delete) => "delete",
+                Some(Message::Nudge(8, 0)) => "right 8",
+                None => "",
+                _ => "other",
+            };
+            assert_eq!(found, wanted, "{key} {focused:?}");
+        };
+        for focused in [Focused::Text, Focused::Page, Focused::Control] {
+            is(0x5a, true, false, focused, "undo");
+            is(0x5a, true, true, focused, "redo");
+            is(0x59, true, false, focused, "redo");
+            is(0x5a, false, false, focused, "");
+        }
+        is(0x2e, false, false, Focused::Text, "");
+        is(0x2e, false, false, Focused::Page, "delete");
+        is(0x27, false, true, Focused::Page, "right 8");
+        is(0x27, false, true, Focused::Control, "");
+        is(0x56, true, false, Focused::Text, "");
+    }
 
     #[test]
     fn window_titles_of_other_apps_are_not_taken() {

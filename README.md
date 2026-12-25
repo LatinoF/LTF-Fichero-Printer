@@ -26,7 +26,9 @@
 - **QR codes and barcodes**: Code 128, EAN-13, and EAN-8, drawn in whole dots so they stay sharp.
 - **Dates**: today's or some days later, always up to date when printed.
 - **Symbols, pictures, and shapes**: photos are turned into dots, frames and lines can have any thickness.
-- **Moving and resizing** with the mouse, with undo and redo.
+- **Layers**: a list of everything on the label, to select, reorder, and delete.
+- **Moving and resizing** with the mouse or the arrow keys, with undo and redo.
+- **Drag and drop**: drop pictures from Explorer onto the editor.
 - **All labels are kept**: open, copy, or print one again at any time.
 - **Direct Bluetooth printing**: up to 99 copies, with battery level, darkness, and print position. No driver, phone, or account.
 - **Fluent design**: light and dark themes, accent colors, icon libraries, and fonts.

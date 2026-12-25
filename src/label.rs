@@ -38,6 +38,10 @@ impl Area {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }
 
+    pub const fn covers(self, other: Self) -> bool {
+        self.x <= other.x && self.y <= other.y && self.right() >= other.right() && self.bottom() >= other.bottom()
+    }
+
     pub const fn touches(self, other: Self) -> bool {
         self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
     }

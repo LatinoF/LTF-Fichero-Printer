@@ -1188,7 +1188,12 @@ pub fn set_property(
                 .map_err(native_error)
         }
         (Handle::TextBox(control), PropertyId::TextBoxText, PropertyValue::Str(value)) => {
-            control.SetText(value).map_err(native_error)
+            let other = control.Text().is_ok_and(|text| text != *value);
+            control.SetText(value).map_err(native_error)?;
+            if other {
+                let _ = super::interaction::caret_to_end(&control.cast().map_err(native_error)?, value);
+            }
+            Ok(())
         }
         (
             Handle::TextBox(control),

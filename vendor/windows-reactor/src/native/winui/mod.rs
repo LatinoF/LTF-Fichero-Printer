@@ -40,7 +40,7 @@ pub use generated::*;
 mod framework;
 mod grid;
 mod interaction;
-pub use interaction::{on_followed, on_mouse_back, on_scroll_end, on_scrolled, set_font, set_font_previews, set_icon_list, set_window_placement, start_minimized};
+pub use interaction::{Focused, on_followed, on_key, on_mouse_back, on_scroll_end, on_scrolled, set_font, set_font_previews, set_icon_list, set_window_placement, start_minimized};
 #[cfg(feature = "test")]
 pub(crate) mod test;
 #[cfg(feature = "test")]
@@ -1330,6 +1330,7 @@ impl WinUiRuntime {
                 }
                 let window = Window::new().map_err(native_error)?;
                 let host = bindings::Grid::new().map_err(native_error)?;
+                let _ = interaction::watch_keys(&host.cast::<UIElement>().map_err(native_error)?);
                 window
                     .SetContent(&host.cast::<UIElement>().map_err(native_error)?)
                     .map_err(native_error)?;

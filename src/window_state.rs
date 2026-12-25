@@ -42,12 +42,13 @@ mod native {
     use super::{Placement, save};
     use crate::link::{self, State};
     use std::cell::RefCell;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            Shell::{DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
     };
@@ -73,9 +74,14 @@ mod native {
     /// The window closes because it was minimized, or the whole app ends.
     static NO_EXIT: AtomicBool = AtomicBool::new(false);
 
+    /// Files can be dropped on the window.
+    static ACCEPTS_FILES: AtomicBool = AtomicBool::new(false);
+
     type Handler = Box<dyn Fn(State)>;
+    type FileHandler = Box<dyn Fn(Vec<PathBuf>)>;
     thread_local! {
         static HANDLER: RefCell<Option<Handler>> = const { RefCell::new(None) };
+        static FILE_HANDLER: RefCell<Option<FileHandler>> = const { RefCell::new(None) };
     }
 
     unsafe extern "system" fn find(hwnd: HWND, found: LPARAM) -> i32 {
@@ -129,6 +135,24 @@ mod native {
         }
     }
 
+    /// The files that were dropped on the window.
+    fn dropped(drop: HDROP) -> Vec<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        unsafe {
+            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+            let files = (0..count).map(|index| {
+                let length = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);
+                let mut path = vec![0u16; length as usize + 1];
+                DragQueryFileW(drop, index, path.as_mut_ptr(), length + 1);
+                path.pop();
+                std::ffi::OsString::from_wide(&path).into()
+            });
+            let files = files.collect();
+            DragFinish(drop);
+            files
+        }
+    }
+
     unsafe extern "system" fn subclass(
         hwnd: HWND,
         msg: u32,
@@ -147,6 +171,15 @@ mod native {
                     });
                     return 1;
                 }
+            }
+            WM_DROPFILES => {
+                let files = dropped(wparam as HDROP);
+                FILE_HANDLER.with_borrow(|handler| {
+                    if let Some(handler) = handler {
+                        handler(files);
+                    }
+                });
+                return 0;
             }
             link::SHOW => {
                 unsafe {
@@ -207,8 +240,9 @@ mod native {
     }
 
     /// Follows the window from now on. `handler` gets what the background
-    /// process says. False while the window does not exist yet.
-    pub fn attach(handler: impl Fn(State) + 'static) -> bool {
+    /// process says, and `files` what is dropped. False while the window does
+    /// not exist yet.
+    pub fn attach(handler: impl Fn(State) + 'static, files: impl Fn(Vec<PathBuf>) + 'static) -> bool {
         if ATTACHED.load(Ordering::Relaxed) {
             return true;
         }
@@ -217,9 +251,19 @@ mod native {
             return false;
         }
         HANDLER.set(Some(Box::new(handler)));
+        FILE_HANDLER.set(Some(Box::new(files)));
         ATTACHED.store(true, Ordering::Relaxed);
+        unsafe { DragAcceptFiles(hwnd, i32::from(ACCEPTS_FILES.load(Ordering::Relaxed))) };
         set_icon(hwnd);
         true
+    }
+
+    /// Whether files can be dropped now. The framework has events for this too,
+    /// but in unpackaged apps Windows often never reports them.
+    pub fn accept_files(accept: bool) {
+        if ACCEPTS_FILES.swap(accept, Ordering::Relaxed) != accept && ATTACHED.load(Ordering::Relaxed) {
+            unsafe { DragAcceptFiles(window(), i32::from(accept)) };
+        }
     }
 
     /// The app's icon (resource 1 of the exe) in the title bar and taskbar.
@@ -254,4 +298,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{attach, ends_app, is_leaving, set_hiding, window};
+pub use native::{accept_files, attach, ends_app, is_leaving, set_hiding, window};

@@ -4,7 +4,7 @@
 use super::icons::Icon;
 use super::widgets::*;
 use super::*;
-use crate::label::*;
+use crate::{editor, label::*};
 
 /// Width of the card with the properties.
 const PANEL: f64 = 266.0;
@@ -73,6 +73,11 @@ fn slide(
 }
 
 impl MainWindow {
+    /// How close to a handle the pointer takes it, in dots.
+    pub(super) fn reach(&self) -> i32 {
+        (12.0 / self.label_scale()).ceil() as i32
+    }
+
     /// Pixels on the screen for each dot of the label.
     pub(super) fn label_scale(&self) -> f64 {
         // A little less, so rounding never cuts the edge of the paper.
@@ -86,8 +91,8 @@ impl MainWindow {
             horizontal(
                 4.0,
                 vec![
-                    icon_button(ctx, Icon::Undo, "Undo", self.editor.can_undo(), false, Message::Undo),
-                    icon_button(ctx, Icon::Redo, "Redo", self.editor.can_redo(), false, Message::Redo),
+                    key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", self.editor.can_undo(), false, Message::Undo),
+                    key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", self.editor.can_redo(), false, Message::Redo),
                     icon_button(ctx, Icon::Add, "New label", !self.editor.label.is_empty(), false, Message::NewLabel),
                 ],
             ),
@@ -121,7 +126,7 @@ impl MainWindow {
                 .column_spacing(CARD_GAP)
                 .children((
                     Border::new().grid_column(0).vertical_alignment(VerticalAlignment::Top).content(left),
-                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(panel),
+                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(stack(vec![self.layers_card(ctx), panel])),
                 )),
         ])
     }
@@ -142,12 +147,17 @@ impl MainWindow {
         let mut layers = vec![
             place(PRINTABLE, Border::new().border_brush(Color::rgb(222, 222, 222)).border_thickness(1.0)),
             place(Area::default(), Border::new()),
-            place(Area::default(), Border::new()),
         ];
+        let mut handles = Vec::new();
         if let Some(item) = self.editor.item() {
-            const HANDLE: f64 = 12.0;
+            const HANDLE: f64 = 10.0;
             layers[1] = place(item.area, Border::new().border_brush(ThemeBrush::Accent).border_thickness(1.5));
-            layers[2] = Border::new()
+            let reach = self.reach();
+            let shown = editor::handles(item.area).into_iter().filter(|((across, down), _)| {
+                (*across != 0 || editor::has_middle_handles(item.area, reach, true))
+                    && (*down != 0 || editor::has_middle_handles(item.area, reach, false))
+            });
+            handles.extend(shown.map(|(sides, (x, y))| KeyedView::new(format!("{sides:?}"), Border::new()
                 .automation_id("overlay")
                 .width(HANDLE)
                 .height(HANDLE)
@@ -155,16 +165,17 @@ impl MainWindow {
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(Thickness::new(
-                    f64::from(item.area.right()) * scale - HANDLE / 2.0,
-                    f64::from(item.area.bottom()) * scale - HANDLE / 2.0,
+                    f64::from(x) * scale - HANDLE / 2.0,
+                    f64::from(y) * scale - HANDLE / 2.0,
                     -HANDLE,
                     -HANDLE,
                 ))
                 .border_brush(Color::rgb(255, 255, 255))
                 .border_thickness(1.5)
                 .background(ThemeBrush::Accent)
-                .content(View::empty());
+                .content(View::empty()))));
         }
+        layers.push(Grid::new().automation_id("overlay").keyed_children(handles));
         layers.push(
             Border::new()
                 .automation_id("follow-track-label")
@@ -205,14 +216,34 @@ impl MainWindow {
         )
     }
 
-    /// Properties of the label itself, and what is on it.
     fn label_panel(&self, ctx: &Ctx) -> View {
         let label = &self.editor.label;
-        let mut parts = vec![named(
+        card(named(
             "Name of the label",
             text_field("Name of the label", &label.title(), &label.name, ctx.callback(Message::Rename)),
-        )];
-        let items = label.items.iter().rev().map(|item| {
+        ))
+    }
+
+    /// Everything on the label, the one in front first.
+    fn layers_card(&self, ctx: &Ctx) -> View {
+        let items = &self.editor.label.items;
+        if items.is_empty() {
+            return card(dim("Add something from the bar above, or drag a picture here."));
+        }
+        let one = self.editor.selected.is_some();
+        let header = split_row(
+            middle("Layers").font_weight(FontWeight::SEMI_BOLD).into(),
+            horizontal(
+                0.0,
+                vec![
+                    icon_button(ctx, Icon::Forward, "Move forward", self.editor.can_reorder(true), false, Message::Reorder(true)),
+                    icon_button(ctx, Icon::Backward, "Move backward", self.editor.can_reorder(false), false, Message::Reorder(false)),
+                    key_button(ctx, Icon::Copy, "Duplicate", "Ctrl+D", one, false, Message::Duplicate),
+                ],
+            ),
+        );
+        let rows = items.iter().rev().map(|item| {
+            let active = self.editor.selected == Some(item.id);
             let icon = match item.kind {
                 Kind::Text { .. } => Icon::Text,
                 Kind::Date { .. } => Icon::Calendar,
@@ -231,19 +262,24 @@ impl MainWindow {
                 Kind::Symbol { glyph } => glyph.clone(),
                 kind => kind.name().into(),
             };
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .automation_name(format!("Select {}", item.kind.name()))
+            let name = item.kind.name();
+            let select = Button::new()
+                .style(if active { ButtonStyle::Accent } else { ButtonStyle::Subtle })
+                .automation_name(format!("Select {name}{}", if active { ", selected" } else { "" }))
+                .height(32.0)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Left)
-                .on_click(ctx.message(Message::Select(item.id)))
-                .content(horizontal(10.0, vec![small_icon(icon), middle(text).max_width(180.0).into()]))
+                .on_click(ctx.message(Message::Select(Some(item.id))))
+                .content(padded_xy(8.0, 0.0, horizontal(10.0, vec![small_icon(icon), middle(text).max_width(150.0).into()])));
+            let delete = key_button(ctx, Icon::Delete, &format!("Delete {name}"), "Del", true, false, Message::Remove(item.id));
+            // A new one for each state, as an existing icon keeps its color.
+            KeyedView::new(
+                format!("{}-{active}", item.id),
+                Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(2.0).children((cell(0, select), cell(1, delete))),
+            )
         });
-        let items: Vec<View> = items.collect();
-        if !items.is_empty() {
-            parts.push(stack_spaced(2.0, items));
-        }
-        card(stack_spaced(12.0, parts))
+        let rows = StackPanel::new().spacing(2.0).keyed_children(rows);
+        card(stack_spaced(6.0, vec![header, rows]))
     }
 
     /// Properties of the selected item.
@@ -266,16 +302,7 @@ impl MainWindow {
         // With a name each: when a line comes or goes, the controls below it must
         // stay the same ones. New ones report their value as a change, which can
         // bring the line back, and so on without end.
-        let mut parts = vec![("name", split_row(
-            middle(item.kind.name()).font_weight(FontWeight::SEMI_BOLD).into(),
-            horizontal(
-                4.0,
-                vec![
-                    icon_button(ctx, Icon::Copy, "Duplicate", true, false, Message::Duplicate),
-                    icon_button(ctx, Icon::Delete, "Delete", true, false, Message::Remove),
-                ],
-            ),
-        ))];
+        let mut parts = Vec::new();
         if !self.item_problem.is_empty() {
             parts.push(("problem", dim(self.item_problem)));
         }

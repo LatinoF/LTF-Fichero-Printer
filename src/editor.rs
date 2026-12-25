@@ -4,11 +4,14 @@
 use crate::label::*;
 use std::mem::{discriminant, take};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Steps that can be undone.
 const STEPS: usize = 100;
 /// Distance in dots at which a dragged item jumps to the middle or an edge.
 const SNAP: i32 = 3;
+/// After a pause this long, typing on is a new step.
+const PAUSE: Duration = Duration::from_millis(800);
 
 /// One change to an item.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +39,8 @@ pub enum Change {
     Invert,
     CenterAcross,
     CenterDown,
+    /// By this many dots, with the arrow keys.
+    Move(i32, i32),
 }
 
 impl Change {
@@ -43,7 +48,7 @@ impl Change {
     fn continues(&self) -> bool {
         matches!(
             self,
-            Self::Text(_) | Self::Size(_) | Self::Days(_) | Self::Level(_) | Self::Thickness(_)
+            Self::Text(_) | Self::Size(_) | Self::Days(_) | Self::Level(_) | Self::Thickness(_) | Self::Move(..)
         )
     }
 
@@ -64,6 +69,9 @@ impl Change {
             (Self::Invert, _) => item.inverted = !item.inverted,
             (Self::CenterAcross, _) => item.area.x = (WIDTH - item.area.w) / 2,
             (Self::CenterDown, _) => item.area.y = (HEIGHT - item.area.h) / 2,
+            (Self::Move(dx, dy), _) => {
+                item.area = Area { x: item.area.x + dx, y: item.area.y + dy, ..item.area }.on_label();
+            }
             (Self::Text(new), Kind::Text { text, .. }) => *text = new,
             (Self::Text(new), Kind::Qr { data } | Kind::Barcode { data, .. }) => *data = new,
             (Self::Format(new), Kind::Date { format, .. }) => *format = new,
@@ -97,8 +105,12 @@ struct Drag {
     /// Where it was taken, in dots.
     from: (i32, i32),
     area: Area,
-    resize: bool,
+    /// The sides that are pulled: -1 is the left or top one, 1 the right or
+    /// bottom one. None of them moves the item.
+    sides: (i32, i32),
     moved: bool,
+    /// What a click without a movement selects.
+    click: Option<u64>,
 }
 
 #[derive(Default)]
@@ -109,6 +121,7 @@ pub struct Editor {
     future: Vec<Label>,
     /// The change that goes on if the next one is of the same kind.
     current: Option<(u64, std::mem::Discriminant<Change>)>,
+    changed: Option<Instant>,
     drag: Option<Drag>,
 }
 
@@ -150,21 +163,57 @@ impl Editor {
         self.remember(before);
     }
 
-    pub fn duplicate(&mut self) {
-        let Some(mut item) = self.item().cloned() else { return };
+    /// Puts a copy in front, a little beside what is at its place.
+    pub fn paste(&mut self, mut item: Item) {
         let before = self.label.clone();
         item.id = self.label.items.iter().map(|item| item.id).max().unwrap_or_default() + 1;
-        item.area = Area { x: item.area.x + 8, y: item.area.y + 8, ..item.area }.on_label();
+        while self.label.items.iter().any(|other| other.area == item.area) {
+            let area = Area { x: item.area.x + 8, y: item.area.y + 8, ..item.area }.on_label();
+            if area == item.area {
+                break;
+            }
+            item.area = area;
+        }
         self.selected = Some(item.id);
         self.label.items.push(item);
         self.remember(before);
     }
 
-    pub fn remove(&mut self) {
-        let Some(id) = self.selected.take() else { return };
+    pub fn duplicate(&mut self) {
+        if let Some(item) = self.item().cloned() {
+            self.paste(item);
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        if self.label.item(id).is_none() {
+            return;
+        }
         let before = self.label.clone();
         self.label.items.retain(|item| item.id != id);
+        self.selected = self.selected.filter(|selected| *selected != id);
+        self.drag = None;
         self.remember(before);
+    }
+
+    /// The place among the items to which the selected one would go, one step
+    /// to the front or to the back.
+    fn next_place(&self, forward: bool) -> Option<(usize, usize)> {
+        let at = self.label.items.iter().position(|item| Some(item.id) == self.selected)?;
+        let to = if forward { at + 1 } else { at.checked_sub(1)? };
+        (to < self.label.items.len()).then_some((at, to))
+    }
+
+    pub fn can_reorder(&self, forward: bool) -> bool {
+        self.next_place(forward).is_some()
+    }
+
+    pub fn reorder(&mut self, forward: bool) {
+        if let Some((at, to)) = self.next_place(forward) {
+            let before = self.label.clone();
+            self.label.items.swap(at, to);
+            self.remember(before);
+        }
     }
 
     /// Changes an item. False when it was like that already: controls also
@@ -177,22 +226,32 @@ impl Editor {
         if self.label == before {
             return false;
         }
-        if same.is_none() || self.current != same {
-            self.remember(before);
-            self.current = same;
-        }
+        self.changed(before, same);
         true
     }
 
-    pub fn rename(&mut self, name: String) -> bool {
-        let changed = self.label.name != name;
-        self.label.name = name;
-        changed
+    /// One more change, which can go on with the last step.
+    fn changed(&mut self, before: Label, same: Option<(u64, std::mem::Discriminant<Change>)>) {
+        let now = Instant::now();
+        let paused = self.changed.replace(now).is_none_or(|last| now - last > PAUSE);
+        if paused || same.is_none() || self.current != same {
+            self.remember(before);
+            self.current = same;
+        }
     }
 
-    /// The name is not part of the steps.
-    fn step(&mut self, mut to: Label) -> Label {
-        to.name.clone_from(&self.label.name);
+    pub fn rename(&mut self, name: String) -> bool {
+        if self.label.name == name {
+            return false;
+        }
+        let before = self.label.clone();
+        self.label.name = name;
+        // No item has this number.
+        self.changed(before, Some((0, discriminant(&Change::Text(String::new())))));
+        true
+    }
+
+    fn step(&mut self, to: Label) -> Label {
         let from = std::mem::replace(&mut self.label, to);
         self.select(self.selected);
         self.drag = None;
@@ -213,23 +272,46 @@ impl Editor {
         }
     }
 
+    /// What is at this place: the one in front, but a frame only at its line or
+    /// if there is nothing in it, and at last something that is close.
+    fn hit(&self, x: i32, y: i32, reach: i32) -> Option<&Item> {
+        let items = || self.label.items.iter().rev();
+        items()
+            .find(|item| item.area.contains(x, y) && on_ink(item, x, y, reach))
+            .or_else(|| items().find(|item| item.area.contains(x, y)))
+            .or_else(|| {
+                items().find(|item| {
+                    let Area { x: left, y: top, w, h } = item.area;
+                    Area { x: left - reach, y: top - reach, w: w + reach * 2, h: h + reach * 2 }.contains(x, y)
+                })
+            })
+    }
+
     /// The pointer is held down at this place, in dots. `reach` is how close to
-    /// the corner of the selected item it changes the size. True when the label
+    /// a handle of the selected item it changes the size. True when the label
     /// changed.
     pub fn pointer(&mut self, x: i32, y: i32, reach: i32) -> bool {
         if self.drag.is_none() {
-            let corner = self.item().map(|item| (item.area.right(), item.area.bottom()));
-            let resize = corner.is_some_and(|(right, bottom)| (x - right).abs() <= reach && (y - bottom).abs() <= reach);
-            if !resize {
-                // The one in front.
-                let hit = self.label.items.iter().rev().find(|item| item.area.contains(x, y));
-                self.select(hit.map(|item| item.id));
+            let sides = self.item().and_then(|item| handle(item.area, x, y, reach));
+            let mut click = self.selected;
+            if sides.is_none() {
+                let hit = self.hit(x, y, reach);
+                click = hit.map(|item| item.id);
+                // One that was chosen in the list can be moved, though another one
+                // covers it. Only a click selects that one.
+                let covered = hit.zip(self.item()).is_some_and(|(hit, item)| {
+                    item.area.contains(x, y) && hit.area.covers(item.area) && on_ink(hit, x, y, reach)
+                });
+                if !covered {
+                    self.select(click);
+                }
             }
             self.drag = Some(Drag {
                 from: (x, y),
                 area: self.item().map(|item| item.area).unwrap_or_default(),
-                resize,
+                sides: sides.unwrap_or_default(),
                 moved: false,
+                click,
             });
             return false;
         }
@@ -240,7 +322,7 @@ impl Editor {
             return false;
         }
         let first = !drag.moved;
-        let area = if drag.resize { resized(drag.area, dx, dy) } else { moved(drag.area, dx, dy) };
+        let area = if drag.sides == (0, 0) { moved(drag.area, dx, dy) } else { resized(drag.area, drag.sides, dx, dy) };
         drag.moved = true;
         let before = first.then(|| self.label.clone());
         let Some(item) = self.label.item_mut(id) else { return false };
@@ -254,10 +336,10 @@ impl Editor {
 
     /// The pointer was let go.
     pub fn release(&mut self) {
-        if let Some(drag) = take(&mut self.drag)
-            && drag.moved
-            && self.past.last() == Some(&self.label)
-        {
+        let Some(drag) = take(&mut self.drag) else { return };
+        if !drag.moved {
+            self.select(drag.click);
+        } else if self.past.last() == Some(&self.label) {
             // Back where it was: nothing to undo.
             self.past.pop();
         }
@@ -275,13 +357,65 @@ fn moved(area: Area, dx: i32, dy: i32) -> Area {
     Area { x, y, ..area }.on_label()
 }
 
-fn resized(area: Area, dx: i32, dy: i32) -> Area {
-    let right = snap(area.right() + dx, [PRINTABLE.right(); 3]);
-    let bottom = snap(area.bottom() + dy, [PRINTABLE.bottom(); 3]);
-    Area {
-        w: (right - area.x).clamp(SMALLEST, WIDTH - area.x),
-        h: (bottom - area.y).clamp(SMALLEST, HEIGHT - area.y),
-        ..area
+/// Both ends of one direction, after pulling at one of them.
+fn pulled((start, end): (i32, i32), side: i32, by: i32, print: (i32, i32), label: i32) -> (i32, i32) {
+    match side {
+        -1 => (snap(start + by, [print.0; 3]).min(end - SMALLEST).max(0), end),
+        1 => (start, snap(end + by, [print.1; 3]).max(start + SMALLEST).min(label)),
+        _ => (start, end),
+    }
+}
+
+fn resized(area: Area, sides: (i32, i32), dx: i32, dy: i32) -> Area {
+    let (print, all) = (PRINTABLE, (area.right(), area.bottom()));
+    let (left, right) = pulled((area.x, all.0), sides.0, dx, (print.x, print.right()), WIDTH);
+    let (top, bottom) = pulled((area.y, all.1), sides.1, dy, (print.y, print.bottom()), HEIGHT);
+    Area { x: left, y: top, w: right - left, h: bottom - top }
+}
+
+/// The handles of an item: the sides each one pulls, and where it is.
+pub fn handles(area: Area) -> [((i32, i32), (i32, i32)); 8] {
+    [(1, 1), (-1, -1), (1, -1), (-1, 1), (1, 0), (-1, 0), (0, 1), (0, -1)]
+        .map(|(across, down)| ((across, down), (area.x + area.w * (across + 1) / 2, area.y + area.h * (down + 1) / 2)))
+}
+
+/// Whether there is room for the handles in the middle of its sides.
+pub fn has_middle_handles(area: Area, reach: i32, across: bool) -> bool {
+    (if across { area.w } else { area.h }) >= reach * 5
+}
+
+/// The sides that are pulled at this place, if a handle is there.
+fn handle(area: Area, x: i32, y: i32, reach: i32) -> Option<(i32, i32)> {
+    // Inside of a small item they reach less, so it can still be moved.
+    let near = |distance: i32, side: i32, size: i32| {
+        let inner = if side == 0 { reach } else { reach.min(size / 4) };
+        let out = if side == 0 { distance.abs() } else { distance * side };
+        out <= reach && out >= -inner
+    };
+    handles(area)
+        .into_iter()
+        .filter(|((across, down), _)| {
+            (*across != 0 || has_middle_handles(area, reach, true)) && (*down != 0 || has_middle_handles(area, reach, false))
+        })
+        .find(|((across, down), (at_x, at_y))| near(x - at_x, *across, area.w) && near(y - at_y, *down, area.h))
+        .map(|(sides, _)| sides)
+}
+
+/// False in the empty middle of a frame.
+fn on_ink(item: &Item, x: i32, y: i32, reach: i32) -> bool {
+    let Kind::Shape { form, thickness, filled: false } = &item.kind else { return true };
+    let (area, line) = (item.area, thickness + reach / 2);
+    match form {
+        Form::Line => true,
+        Form::Ellipse => {
+            let (a, b) = (f64::from(area.w) / 2.0, f64::from(area.h) / 2.0);
+            let (dx, dy) = (f64::from(x - area.x) - a, f64::from(y - area.y) - b);
+            let inner = ((a - f64::from(line)).max(0.1), (b - f64::from(line)).max(0.1));
+            (dx / inner.0).powi(2) + (dy / inner.1).powi(2) >= 1.0
+        }
+        Form::Rectangle | Form::Rounded => {
+            x - area.x < line || y - area.y < line || area.right() - x <= line || area.bottom() - y <= line
+        }
     }
 }
 
@@ -368,7 +502,105 @@ mod tests {
         assert_eq!(editor.label.items[0].area, Area { x: 50, y: 20, w: 40, h: 60 });
         editor.duplicate();
         assert_eq!(editor.label.items[1].turns, 1);
-        editor.remove();
+        editor.remove(2);
+        assert_eq!((editor.label.items.len(), editor.selected), (1, None));
+        editor.remove(2);
+        editor.undo();
+        assert_eq!(editor.label.items.len(), 2);
+    }
+
+    #[test]
+    fn typing_after_a_pause_is_a_new_step() {
+        let mut editor = editor();
+        editor.change(1, Change::Text("ab".into()));
+        editor.changed = Instant::now().checked_sub(PAUSE * 2);
+        editor.change(1, Change::Text("abc".into()));
+        editor.undo();
+        assert!(matches!(&editor.label.items[0].kind, Kind::Text { text, .. } if text == "ab"));
+    }
+
+    #[test]
+    fn the_name_can_be_undone() {
+        let mut editor = editor();
+        assert!(editor.rename("A".into()) && editor.rename("AB".into()) && !editor.rename("AB".into()));
+        editor.undo();
+        assert_eq!(editor.label.name, "");
         assert_eq!(editor.label.items.len(), 1);
+    }
+
+    #[test]
+    fn every_side_can_be_pulled() {
+        let mut editor = editor();
+        for (from, to, area) in [
+            ((40, 30), (30, 20), Area { x: 30, y: 20, w: 70, h: 50 }),
+            ((65, 20), (65, 30), Area { x: 30, y: 30, w: 70, h: 40 }),
+            ((100, 50), (120, 90), Area { x: 30, y: 30, w: 90, h: 40 }),
+            ((30, 70), (200, 0), Area { x: 112, y: 30, w: SMALLEST, h: SMALLEST }),
+        ] {
+            editor.pointer(from.0, from.1, 4);
+            editor.pointer(to.0, to.1, 4);
+            editor.release();
+            assert_eq!(editor.label.items[0].area, area);
+        }
+        // Small, but its middle still moves it.
+        editor.pointer(116, 34, 4);
+        editor.pointer(96, 44, 4);
+        assert_eq!(editor.label.items[0].area, Area { x: 92, y: 40, w: SMALLEST, h: SMALLEST });
+    }
+
+    #[test]
+    fn a_frame_in_front_does_not_cover_what_is_in_it() {
+        let mut editor = editor();
+        let mut frame = |form| {
+            editor.open(Label::new());
+            editor.add(Kind::Text { text: "a".into(), style: Style::default() });
+            editor.label.items[0].area = Area { x: 80, y: 40, w: 60, h: 30 };
+            editor.add(Kind::Shape { form, thickness: 3, filled: false });
+            editor.reorder(true);
+            assert_eq!(editor.label.items[1].id, 2);
+            let mut click = |x, y| {
+                editor.select(None);
+                editor.pointer(x, y, 4);
+                editor.release();
+                editor.selected
+            };
+            [click(110, 55), click(17, 56), click(50, 50)]
+        };
+        // In the frame, where nothing else is, it is meant too.
+        assert_eq!(frame(Form::Rectangle), [Some(1), Some(2), Some(2)]);
+        assert_eq!(frame(Form::Ellipse), [Some(1), Some(2), Some(2)]);
+    }
+
+    #[test]
+    fn a_covered_item_can_be_moved_and_reordered() {
+        let mut editor = editor();
+        editor.add(Kind::Qr { data: "a".into() });
+        editor.label.items[1].area = Area { x: 30, y: 20, w: 80, h: 60 };
+        editor.select(Some(1));
+        editor.pointer(70, 50, 4);
+        editor.pointer(75, 50, 4);
+        editor.release();
+        assert_eq!((editor.label.items[0].area.x, editor.selected), (45, Some(1)));
+        // A click means the one that is seen.
+        editor.pointer(70, 50, 4);
+        editor.release();
+        assert_eq!(editor.selected, Some(2));
+        assert!(!editor.can_reorder(true) && editor.can_reorder(false));
+        editor.reorder(false);
+        assert_eq!(editor.label.items[0].id, 2);
+        editor.undo();
+        assert_eq!(editor.label.items[0].id, 1);
+    }
+
+    #[test]
+    fn copies_are_put_beside_each_other() {
+        let mut editor = editor();
+        let item = editor.item().unwrap().clone();
+        editor.paste(item.clone());
+        editor.paste(item);
+        assert_eq!(editor.label.items.iter().map(|item| (item.id, item.area.x)).collect::<Vec<_>>(), [(1, 40), (2, 48), (3, 56)]);
+        assert!(editor.change(3, Change::Move(-1, 0)) && editor.change(3, Change::Move(-1, 0)));
+        editor.undo();
+        assert_eq!(editor.label.items[2].area.x, 56);
     }
 }

@@ -814,6 +814,139 @@ fn apply_font(element: &UIElement) -> windows_core::Result<()> {
     Ok(())
 }
 
+windows_core::imp::define_interface!(
+    KeyHandler,
+    KeyHandlerVtable,
+    0xdb68e7cc_9a2b_527d_9989_25284daccc03
+);
+#[repr(C)]
+pub struct KeyHandlerVtable {
+    base: windows_core::IUnknown_Vtbl,
+    invoke: unsafe extern "system" fn(Raw, Raw, Raw) -> windows_core::HRESULT,
+}
+struct KeyHandlerBox<F: Fn(&IInspectable) + 'static>(core::marker::PhantomData<F>);
+impl<F: Fn(&IInspectable) + 'static> KeyHandlerBox<F> {
+    const VTABLE: KeyHandlerVtable = KeyHandlerVtable {
+        base: windows_core::IUnknown_Vtbl {
+            QueryInterface: windows_core::imp::DelegateBox::<KeyHandler, F>::QueryInterface,
+            AddRef: windows_core::imp::DelegateBox::<KeyHandler, F>::AddRef,
+            Release: windows_core::imp::DelegateBox::<KeyHandler, F>::Release,
+        },
+        invoke: Self::invoke,
+    };
+    unsafe extern "system" fn invoke(this: Raw, _: Raw, args: Raw) -> windows_core::HRESULT {
+        unsafe {
+            let this = &mut *(this as *mut *mut core::ffi::c_void
+                as *mut windows_core::imp::DelegateBox<KeyHandler, F>);
+            if let Some(args) = IInspectable::from_raw_borrowed(&args) {
+                (this.invoke)(args);
+            }
+        }
+        windows_core::HRESULT(0)
+    }
+}
+
+windows_core::imp::define_interface!(
+    IKeyArgs,
+    IKeyArgsVtable,
+    0xee357007_a2d6_5c75_9431_05fd66ec7915
+);
+#[repr(C)]
+pub struct IKeyArgsVtable {
+    base: windows_core::IInspectable_Vtbl,
+    key: unsafe extern "system" fn(Raw, *mut i32) -> windows_core::HRESULT,
+    status: usize,
+    handled: usize,
+    set_handled: unsafe extern "system" fn(Raw, bool) -> windows_core::HRESULT,
+}
+windows_core::imp::define_interface!(
+    IRoutedArgs,
+    IRoutedArgsVtable,
+    0x0908c407_1c7d_5de3_9c50_d971c62ec8ec
+);
+#[repr(C)]
+pub struct IRoutedArgsVtable {
+    base: windows_core::IInspectable_Vtbl,
+    source: unsafe extern "system" fn(Raw, *mut Raw) -> windows_core::HRESULT,
+}
+
+/// What has the focus when a key is pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focused {
+    /// A text field, which needs most keys itself.
+    Text,
+    /// A button or the page, which leave most keys unused.
+    Page,
+    /// A list, slider, or switch, which uses the arrows.
+    Control,
+}
+
+type KeyCallback = std::rc::Rc<dyn Fn(i32, Focused) -> bool>;
+thread_local! {
+    static KEYS: RefCell<Option<KeyCallback>> = const { RefCell::new(None) };
+}
+
+/// Call this with the number of a pressed key and what has the focus, before
+/// any control gets it. If it returns true, no control does.
+pub fn on_key(callback: impl Fn(i32, Focused) -> bool + 'static) {
+    KEYS.with_borrow_mut(|current| *current = Some(std::rc::Rc::new(callback)));
+}
+
+fn key_pressed(args: &IInspectable) -> windows_core::Result<()> {
+    unsafe {
+        let mut source = std::ptr::null_mut();
+        let routed = args.cast::<IRoutedArgs>()?;
+        (Interface::vtable(&routed).source)(Interface::as_raw(&routed), &mut source).ok()?;
+        let source = (!source.is_null()).then(|| IInspectable::from_raw(source));
+        let focused = match source {
+            Some(source) if source.cast::<ITextBox>().is_ok() => Focused::Text,
+            Some(source) if source.cast::<IButtonBase>().is_ok() => Focused::Page,
+            Some(source) if source.cast::<super::bindings::ScrollViewer>().is_ok() => Focused::Page,
+            Some(source) if source.cast::<IControl>().is_ok() => Focused::Control,
+            _ => Focused::Page,
+        };
+        let args = args.cast::<IKeyArgs>()?;
+        let mut key = 0;
+        (Interface::vtable(&args).key)(Interface::as_raw(&args), &mut key).ok()?;
+        let callback = KEYS.with_borrow(|callback| callback.clone());
+        if callback.is_some_and(|callback| callback(key, focused)) {
+            (Interface::vtable(&args).set_handled)(Interface::as_raw(&args), true).ok()?;
+        }
+    }
+    Ok(())
+}
+
+/// For the root of the window, which also gets the keys while nothing has the focus.
+pub(super) fn watch_keys(element: &UIElement) -> windows_core::Result<()> {
+    fn boxed<F: Fn(&IInspectable) + 'static>(handler: F) -> KeyHandler {
+        let com = windows_core::imp::DelegateBox::<KeyHandler, F>::new(&KeyHandlerBox::<F>::VTABLE, handler);
+        unsafe { core::mem::transmute(windows_core::imp::box_new(com)) }
+    }
+    let handler = boxed(|args| {
+        let _ = key_pressed(args);
+    });
+    let element = element.cast::<IUIElement>()?;
+    let mut token = 0;
+    unsafe {
+        (Interface::vtable(&element).PreviewKeyDown)(Interface::as_raw(&element), Interface::as_raw(&handler), &mut token)
+            .ok()
+    }
+}
+
+/// A new text would put the caret of the field in use at its start.
+pub(super) fn caret_to_end(field: &ITextBox, text: &str) -> windows_core::Result<()> {
+    unsafe {
+        let element = field.cast::<IUIElement>()?;
+        let mut focus = 0;
+        (Interface::vtable(&element).FocusState)(Interface::as_raw(&element), &mut focus).ok()?;
+        if focus != 0 {
+            let end = text.encode_utf16().count() as i32;
+            (Interface::vtable(field).SetSelectionStart)(Interface::as_raw(field), end).ok()?;
+        }
+    }
+    Ok(())
+}
+
 /// Report the back button of the mouse, which no control handles itself.
 fn watch_back_button(element: &UIElement) -> windows_core::Result<()> {
     let revoker = element.PointerPressed(|sender, args| {

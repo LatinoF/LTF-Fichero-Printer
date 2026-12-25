@@ -16,7 +16,7 @@ pub(crate) use test::*;
 pub use app::*;
 pub use core::public::*;
 pub use element::*;
-pub use native::{on_followed, on_mouse_back, on_scroll_end, on_scrolled, set_font, set_font_previews, set_icon_list, set_window_placement, start_minimized};
+pub use native::{Focused, on_followed, on_key, on_mouse_back, on_scroll_end, on_scrolled, set_font, set_font_previews, set_icon_list, set_window_placement, start_minimized};
 pub use generated::public::*;
 pub use reference::{
     CompositionHostError, CompositionHostEvent, ElementObservation, ElementRef, FocusControl,

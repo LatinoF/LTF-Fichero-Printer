@@ -64,6 +64,11 @@ pub fn command(
 
 /// Square button with only an icon; its name shows under the pointer.
 pub fn icon_button(ctx: &Ctx, icon: Icon, name: &str, enabled: bool, active: bool, msg: Message) -> View {
+    key_button(ctx, icon, name, "", enabled, active, msg)
+}
+
+/// The same with its shortcut under the pointer.
+pub fn key_button(ctx: &Ctx, icon: Icon, name: &str, keys: &str, enabled: bool, active: bool, msg: Message) -> View {
     let button = Button::new()
         .style(if active { ButtonStyle::Accent } else { ButtonStyle::Subtle })
         .is_enabled(enabled)
@@ -73,7 +78,7 @@ pub fn icon_button(ctx: &Ctx, icon: Icon, name: &str, enabled: bool, active: boo
         .height(32.0)
         .on_click(ctx.message(msg))
         .content(padded(0.0, small_icon(icon)))
-        .tooltip(name);
+        .tooltip(if keys.is_empty() { name.to_owned() } else { format!("{name} ({keys})") });
     // A new one for each state, as an existing icon keeps its color.
     StackPanel::new().keyed_children([KeyedView::new(u64::from(active), button)])
 }

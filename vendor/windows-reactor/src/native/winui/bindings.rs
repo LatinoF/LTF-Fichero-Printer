@@ -17775,7 +17775,8 @@ pub struct ITextBox_Vtbl {
     SelectionLength: usize,
     SetSelectionLength: usize,
     SelectionStart: usize,
-    SetSelectionStart: usize,
+    pub SetSelectionStart:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> windows_core::HRESULT,
     MaxLength: usize,
     SetMaxLength: usize,
     IsReadOnly: usize,
@@ -19674,7 +19675,8 @@ pub struct IUIElement_Vtbl {
     SetShadow: usize,
     RasterizationScale: usize,
     SetRasterizationScale: usize,
-    FocusState: usize,
+    pub FocusState:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> windows_core::HRESULT,
     UseSystemFocusVisuals: usize,
     SetUseSystemFocusVisuals: usize,
     XYFocusLeft: usize,
@@ -19822,7 +19824,11 @@ pub struct IUIElement_Vtbl {
     RemoveLosingFocus: usize,
     NoFocusCandidateFound: usize,
     RemoveNoFocusCandidateFound: usize,
-    PreviewKeyDown: usize,
+    pub PreviewKeyDown: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut i64,
+    ) -> windows_core::HRESULT,
     RemovePreviewKeyDown: usize,
     PreviewKeyUp: usize,
     RemovePreviewKeyUp: usize,

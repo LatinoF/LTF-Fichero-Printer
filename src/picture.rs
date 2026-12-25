@@ -2,7 +2,7 @@
 
 use crate::raster::Bitmap;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{GrayImage, ImageEncoder, Luma, codecs::png, imageops};
+use image::{DynamicImage, GrayImage, ImageDecoder, ImageEncoder, Luma, codecs::png, imageops};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,12 +13,19 @@ const LARGEST: (u32, u32) = (480, 224);
 
 /// Reads a file and keeps a small gray copy of it.
 pub fn import(file: &Path) -> Result<Arc<str>, String> {
-    let picture = image::ImageReader::open(file)
+    const OTHER: &str = "This file is not a picture that can be opened";
+    let mut decoder = image::ImageReader::open(file)
         .and_then(|reader| reader.with_guessed_format())
         .map_err(|_| "Cannot read the picture")?
-        .decode()
-        .map_err(|_| "This file is not a picture that can be opened")?
-        .to_rgba8();
+        .into_decoder()
+        .map_err(|_| OTHER)?;
+    // Phones store photos as the camera was held, and how to turn them.
+    let turned = decoder.orientation();
+    let mut picture = DynamicImage::from_decoder(decoder).map_err(|_| OTHER)?;
+    if let Ok(turned) = turned {
+        picture.apply_orientation(turned);
+    }
+    let picture = picture.to_rgba8();
     // Transparent is white, like the label.
     let mut gray = GrayImage::from_fn(picture.width(), picture.height(), |x, y| {
         let [r, g, b, a] = picture.get_pixel(x, y).0.map(u32::from);
@@ -110,6 +117,20 @@ mod tests {
         let ink = wide.ink().unwrap();
         assert_eq!((ink.w, ink.h, ink.y), (60, 15, 22));
         assert!(draw(&gray(0, 0, 20, 20), false, 50, 60, 60).unwrap().ink().is_none());
+    }
+
+    #[test]
+    fn a_photo_of_a_turned_phone_is_upright() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("photo.jpg");
+        image::RgbImage::new(40, 20).save(&file).unwrap();
+        let plain = std::fs::read(&file).unwrap();
+        // Right after the start of the file: a quarter turn, as Exif tells it.
+        let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        std::fs::write(&file, [&plain[..2], exif, &plain[2..]].concat()).unwrap();
+        let data = STANDARD.decode(&*import(&file).unwrap()).unwrap();
+        let picture = image::load_from_memory(&data).unwrap();
+        assert_eq!((picture.width(), picture.height()), (20, 40));
     }
 
     #[test]
