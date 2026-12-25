@@ -1,0 +1,928 @@
+//! The window: its state and what every action does. Pages are in `views`.
+
+use crate::{
+    bluetooth::{self, Device},
+    editor::{Change, Editor},
+    fonts, instance,
+    label::{self, Kind, Label},
+    layout, library,
+    link::{self, Command, State},
+    picture,
+    printer::Job,
+    raster,
+    settings::{self, AppSettings},
+    startup, text, window_state,
+};
+use std::sync::Arc;
+use std::time::Duration;
+use windows_reactor::*;
+use windows_sys::Win32::Foundation::HWND;
+
+// Generated: every library has the same icons, not all of them in use.
+#[allow(dead_code)]
+mod icon_data;
+mod editor_page;
+mod icons;
+mod picker;
+mod views;
+// Shared with the other LTF apps, so not all of it is in use.
+#[allow(dead_code)]
+mod widgets;
+
+use icons::Icon;
+
+pub const APP_NAME: &str = "LTF Fichero Printer";
+/// Title of the main window, including the version.
+pub const WINDOW_TITLE: &str = concat!("LTF Fichero Printer (", env!("CARGO_PKG_VERSION"), ")");
+
+/// Recognizes the main window of any version, whose title may differ.
+pub fn is_window_title(title: &str) -> bool {
+    title.strip_prefix(APP_NAME).is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+}
+
+const DEFAULT_ACCENT: (u8, u8, u8) = (0x28, 0x78, 0xD8);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Page {
+    Editor,
+    Labels,
+    Printer,
+    Settings,
+}
+
+impl Page {
+    const ALL: [Page; 4] = [Page::Editor, Page::Labels, Page::Printer, Page::Settings];
+    /// All pages except Settings, which is a pinned button below them.
+    const MENU: [Page; 3] = [Page::Editor, Page::Labels, Page::Printer];
+
+    /// The name in the navigation.
+    fn tag(self) -> &'static str {
+        match self {
+            Page::Editor => "Editor",
+            Page::Labels => "Labels",
+            Page::Printer => "Printer",
+            Page::Settings => "Settings",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Page> {
+        Page::ALL.into_iter().find(|page| page.tag() == tag)
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Page::Editor => Icon::Tag,
+            Page::Labels => Icon::Folder,
+            Page::Printer => Icon::Printer,
+            Page::Settings => Icon::Settings,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Message {
+    Nothing,
+
+    /// By the name on its button.
+    Add(&'static str),
+    /// A new picture, or another one for this item.
+    ChoosePicture(Option<u64>),
+    PictureChosen(Option<u64>, Option<Result<Arc<str>, String>>),
+    Edit(u64, Change),
+    Rename(String),
+    Select(u64),
+    Duplicate,
+    Remove,
+    Undo,
+    Redo,
+    /// Area and position of the pointer in it, not a number when it is let go.
+    Pointer((String, f64, f64)),
+    NewLabel,
+    SaveLabel,
+    Fonts(Vec<String>),
+
+    OpenLabel(String),
+    DuplicateLabel(String),
+    DeleteLabel(String),
+    DeleteDialogClosed(ContentDialogResult),
+
+    Copies(Option<f64>),
+    Print,
+    CancelPrint,
+    Paired(Vec<Device>),
+    SetPrinter(Option<usize>),
+    CheckPrinter,
+    PairPrinter,
+    SetDensity(&'static str),
+    SetAutoOff(&'static str),
+    MoveRight(f64),
+    MoveDown(f64),
+
+    NavSelection(Option<String>),
+    Navigate(&'static str),
+    PaneChanged(bool),
+    WindowResized(WindowSize),
+    ColorScheme(bool),
+
+    /// From the background process.
+    State(State),
+    /// Follows the window and finds the background process; tries again by
+    /// itself, since neither may be there right after the start.
+    Connect,
+    StatusExpired(u64),
+
+    SettingsTabSelected(&'static str),
+    SetStartWithWindows(bool),
+    SetStartMinimized(bool),
+    SetCloseToTray(bool),
+    SetMinimizeToTray(bool),
+    SetCheckUpdates(bool),
+    SetAutoUpdate(bool),
+    CheckUpdates,
+    InstallUpdate,
+
+    SetTheme(&'static str),
+    SetFont(&'static str),
+    SetIconLibrary(&'static str),
+    SetIconType(&'static str),
+    SetAccent(Color),
+    OpenColorPicker,
+    ColorPicked(Option<Color>),
+    /// Saves a changed accent and follows high contrast.
+    AppearanceTick(Option<Color>),
+
+    OpenDataFolder,
+    ResetPreferences,
+    ResetDialogClosed(ContentDialogResult),
+}
+
+pub struct MainWindow {
+    page: Page,
+    pane_open: bool,
+    window_width: f64,
+    is_dark: bool,
+
+    settings: AppSettings,
+    settings_writable: bool,
+    /// Beside the title of the page, for a few seconds.
+    status: String,
+    /// The status that is about to disappear, and the number of that wait.
+    expiring: String,
+    status_round: u64,
+    start_with_windows: bool,
+
+    /// What the background process said last.
+    state: State,
+    /// Its window, null while there is none.
+    background: isize,
+    /// The user knows about the update that can be installed.
+    update_known: bool,
+
+    editor: Editor,
+    /// The dots of the label, for the screen.
+    preview: EncodedImage,
+    /// The label has something to print.
+    has_ink: bool,
+    /// What is wrong with the selected item.
+    item_problem: &'static str,
+    /// A change is about to be saved.
+    saving: bool,
+    /// The label changed last comes first.
+    labels: Vec<Saved>,
+    /// The label that is deleted if the user agrees.
+    deleting: Option<String>,
+    fonts: Vec<String>,
+    copies: u32,
+    paired: Vec<Device>,
+
+    settings_tab: &'static str,
+    high_contrast_color: Option<Color>,
+    /// The accent was changed and is saved with the next appearance check.
+    accent_changed: bool,
+    /// Color the picker starts with; open while there is one.
+    color_pick: Option<(u8, u8, u8)>,
+    confirm_reset: bool,
+}
+
+/// A label on the page of all labels.
+struct Saved {
+    label: Label,
+    picture: EncodedImage,
+}
+
+impl Saved {
+    fn new(label: Label) -> Self {
+        let picture = EncodedImage::new(raster::draw(&label).png(2));
+        Self { label, picture }
+    }
+}
+
+const NO_FILE: &str = "The label could not be saved";
+
+fn configured_accent(settings: &AppSettings) -> Color {
+    let (r, g, b) = AppSettings::parse_accent(&settings.accent_color).unwrap_or(DEFAULT_ACCENT);
+    Color::rgb(r, g, b)
+}
+
+fn apply_font(id: &str) -> Result<(), String> {
+    let font = fonts::find(id);
+    crate::accent::set_font(font.source()?.as_deref())?;
+    layout::set_text_scale(font.width);
+    Ok(())
+}
+
+impl MainWindow {
+    fn save_settings(&mut self) {
+        if !self.settings_writable {
+            self.status = "Settings could not be loaded; the existing file was not overwritten.".into();
+        } else if let Err(error) = settings::save(&self.settings) {
+            self.status = error;
+        }
+        self.tell(&Command::Settings(Box::new(self.settings.clone())));
+    }
+
+    /// Changes one setting. Controls also report values they were just given,
+    /// which are not worth a write.
+    fn change<T: PartialEq>(&mut self, field: impl Fn(&mut AppSettings) -> &mut T, value: T) -> bool {
+        let field = field(&mut self.settings);
+        if *field == value {
+            return false;
+        }
+        *field = value;
+        self.save_settings();
+        window_state::set_hiding(self.settings.closes_to_tray(), self.settings.minimizes_to_tray());
+        true
+    }
+
+    /// Tells the background process something; nothing in a preview.
+    fn tell(&self, command: &Command) {
+        if self.background != 0 {
+            link::send(self.background as HWND, command);
+        }
+    }
+
+    /// Takes over what the background process says.
+    fn follow(&mut self, state: State) {
+        self.state = state;
+        if let Some(version) = &self.state.update
+            && !std::mem::replace(&mut self.update_known, true)
+            && !self.settings.auto_update
+        {
+            self.status = format!("Version {version} is available: install it in Settings, General");
+        }
+    }
+
+    fn connect(&mut self, context: &ComponentContext<Self>) {
+        let sender = context.sender();
+        let attached = window_state::attach(move |state| {
+            sender.send(Message::State(state));
+        });
+        self.background = if attached { link::background() as isize } else { 0 };
+        if self.background != 0 {
+            self.check_printer();
+            self.tell(&Command::Hello(window_state::window() as isize));
+        } else {
+            context.spawn_background(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                Message::Connect
+            });
+        }
+    }
+
+    /// Clears the status a few seconds after it appears.
+    fn expire_status(&mut self, context: &ComponentContext<Self>) {
+        const SHOWN: Duration = Duration::from_secs(6);
+        if self.status == self.expiring {
+            return;
+        }
+        // Ends the earlier wait too, so a new message has its full time.
+        self.status_round += 1;
+        if !self.status.is_empty() {
+            let round = self.status_round;
+            context.spawn_background(move |_| {
+                std::thread::sleep(SHOWN);
+                Message::StatusExpired(round)
+            });
+        }
+        self.expiring = self.status.clone();
+    }
+
+    fn check_printer(&self) {
+        if let Some(printer) = &self.settings.printer {
+            self.tell(&Command::CheckPrinter(printer.address));
+        }
+    }
+
+    /// Draws the label again.
+    fn redraw(&mut self) {
+        let canvas = raster::draw(&self.editor.label);
+        self.has_ink = canvas.ink().is_some();
+        self.preview = EncodedImage::new(canvas.png(4));
+        self.find_problem();
+    }
+
+    fn find_problem(&mut self) {
+        self.item_problem = self.editor.item().and_then(raster::problem).unwrap_or_default();
+    }
+
+    /// After every change of the label. It is saved a moment later, so not for
+    /// every letter.
+    fn label_changed(&mut self, context: &ComponentContext<Self>) {
+        self.redraw();
+        if !std::mem::replace(&mut self.saving, true) {
+            context.spawn_background(|_| {
+                std::thread::sleep(Duration::from_millis(200));
+                Message::SaveLabel
+            });
+        }
+    }
+
+    fn save_label(&mut self) {
+        if !std::mem::take(&mut self.saving) {
+            return;
+        }
+        let label = &self.editor.label;
+        self.labels.retain(|saved| saved.label.id != label.id);
+        let result = if label.is_empty() {
+            library::delete(&label.id)
+        } else {
+            self.labels.insert(0, Saved::new(label.clone()));
+            library::save(label)
+        };
+        if result.is_err() {
+            self.status = NO_FILE.into();
+        }
+    }
+
+    fn open_label(&mut self, label: Label) {
+        self.save_label();
+        self.editor.open(label);
+        self.redraw();
+        self.page = Page::Editor;
+    }
+
+    fn find_label(&self, id: &str) -> Option<&Label> {
+        self.labels.iter().map(|saved| &saved.label).find(|label| label.id == id)
+    }
+
+    /// Looks for printers that were paired meanwhile.
+    fn find_printers(&self, context: &ComponentContext<Self>) {
+        if self.page == Page::Printer || self.settings.printer.is_none() {
+            context.spawn_background(|_| Message::Paired(bluetooth::paired()));
+        }
+    }
+
+    fn use_printer(&mut self, printer: Device) {
+        if self.settings.printer.as_ref() != Some(&printer) {
+            self.settings.printer = Some(printer);
+            self.save_settings();
+            self.check_printer();
+        }
+    }
+
+    fn print(&mut self) {
+        let Some(printer) = &self.settings.printer else {
+            self.page = Page::Printer;
+            return;
+        };
+        // Drawn now, since the date can be another one than on the screen.
+        let canvas = raster::draw(&self.editor.label);
+        let job = Job {
+            address: printer.address,
+            lines: raster::lines(&canvas, self.settings.shift_right, self.settings.shift_down),
+            copies: self.copies,
+            density: self.settings.density,
+        };
+        self.tell(&Command::Print(job));
+    }
+
+    fn show_accent(&mut self) {
+        let color = self.high_contrast_color.unwrap_or_else(|| configured_accent(&self.settings));
+        if let Err(error) = crate::accent::set_accent(color) {
+            self.status = error;
+        }
+    }
+
+    fn handle(&mut self, message: Message, context: &ComponentContext<Self>) {
+        match message {
+            Message::Nothing => {}
+
+            Message::Add(name) => {
+                let style = label::Style::default();
+                let kind = match name {
+                    "Text" => Kind::Text { text: "Text".into(), style },
+                    "Date" => Kind::Date { format: label::DateFormat::DayMonthYear, days: 0, style },
+                    "Symbol" => Kind::Symbol { glyph: editor_page::SYMBOLS[0].into() },
+                    "QR code" => Kind::Qr { data: "https://".into() },
+                    "Barcode" => Kind::Barcode {
+                        data: "12345678".into(),
+                        symbology: label::Symbology::Code128,
+                        caption: true,
+                    },
+                    "Shape" => Kind::Shape { form: label::Form::Rounded, thickness: 3, filled: false },
+                    _ => return self.handle(Message::ChoosePicture(None), context),
+                };
+                self.editor.add(kind);
+                self.label_changed(context);
+            }
+            Message::ChoosePicture(item) => {
+                context.spawn_background(move |_| {
+                    let file = rfd::FileDialog::new()
+                        .set_title("Choose a picture")
+                        .add_filter("Pictures", &picture::FILES)
+                        .pick_file();
+                    Message::PictureChosen(item, file.map(|file| picture::import(&file)))
+                });
+            }
+            Message::PictureChosen(item, picture) => match (item, picture) {
+                (_, None) => {}
+                (_, Some(Err(error))) => self.status = error,
+                (Some(id), Some(Ok(data))) => self.handle(Message::Edit(id, Change::Picture(data)), context),
+                (None, Some(Ok(data))) => {
+                    self.editor.add(Kind::Picture { data, photo: true, level: 50 });
+                    self.label_changed(context);
+                }
+            },
+            Message::Edit(id, change) => {
+                if self.editor.change(id, change) {
+                    self.label_changed(context);
+                }
+            }
+            Message::Rename(name) => {
+                if self.editor.rename(name) {
+                    self.label_changed(context);
+                }
+            }
+            Message::Select(id) => {
+                self.editor.select(Some(id));
+                self.find_problem();
+            }
+            Message::Duplicate => {
+                self.editor.duplicate();
+                self.label_changed(context);
+            }
+            Message::Remove => {
+                self.editor.remove();
+                self.label_changed(context);
+            }
+            Message::Undo => {
+                self.editor.undo();
+                self.label_changed(context);
+            }
+            Message::Redo => {
+                self.editor.redo();
+                self.label_changed(context);
+            }
+            Message::Pointer((_, x, y)) => {
+                if x.is_nan() {
+                    self.editor.release();
+                    return;
+                }
+                let at = |part: f64, size: i32| (part * f64::from(size)).round() as i32;
+                let reach = (12.0 / self.label_scale()).ceil() as i32;
+                if self.editor.pointer(at(x, label::WIDTH), at(y, label::HEIGHT), reach) {
+                    self.label_changed(context);
+                } else {
+                    self.find_problem();
+                }
+            }
+            Message::NewLabel => self.open_label(Label::new()),
+            Message::SaveLabel => self.save_label(),
+            Message::Fonts(fonts) => self.fonts = fonts,
+
+            Message::OpenLabel(id) => {
+                if let Some(label) = self.find_label(&id).cloned() {
+                    self.open_label(label);
+                }
+            }
+            Message::DuplicateLabel(id) => {
+                if let Some(label) = self.find_label(&id).cloned() {
+                    let name = if label.name.is_empty() { String::new() } else { format!("{} (copy)", label.name) };
+                    let copy = Label { id: Label::new().id, name, ..label };
+                    if library::save(&copy).is_err() {
+                        self.status = NO_FILE.into();
+                    }
+                    self.labels.insert(0, Saved::new(copy));
+                }
+            }
+            Message::DeleteLabel(id) => self.deleting = Some(id),
+            Message::DeleteDialogClosed(result) => {
+                // Reported again after one of the buttons closed it.
+                let Some(id) = self.deleting.take().filter(|_| result == ContentDialogResult::Primary) else {
+                    return;
+                };
+                match library::delete(&id) {
+                    Ok(()) => {
+                        self.labels.retain(|saved| saved.label.id != id);
+                        if self.editor.label.id == id {
+                            self.saving = false;
+                            self.editor.open(Label::new());
+                            self.redraw();
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
+
+            Message::Copies(count) => self.copies = count.unwrap_or(1.0).clamp(1.0, 99.0) as u32,
+            Message::Print => self.print(),
+            Message::CancelPrint => self.tell(&Command::CancelPrint),
+            Message::Paired(printers) => {
+                self.paired = printers;
+                if let ([only], None) = (self.paired.as_slice(), &self.settings.printer) {
+                    let only = only.clone();
+                    self.use_printer(only);
+                }
+            }
+            Message::SetPrinter(index) => {
+                if let Some(printer) = index.and_then(|index| self.paired.get(index)).cloned() {
+                    self.use_printer(printer);
+                }
+            }
+            Message::CheckPrinter => self.check_printer(),
+            Message::PairPrinter => {
+                if open::that("ms-settings:bluetooth").is_err() {
+                    self.status = "Cannot open the Bluetooth settings of Windows".into();
+                }
+            }
+            Message::SetDensity(density) => {
+                let density = density.parse().unwrap_or(1);
+                self.change(|settings| &mut settings.density, density);
+            }
+            Message::SetAutoOff(minutes) => {
+                if let (Ok(minutes), Some(printer)) = (minutes.parse(), &self.settings.printer)
+                    && self.state.printer.auto_off.is_some_and(|now| now != minutes)
+                {
+                    self.tell(&Command::AutoOff(printer.address, minutes));
+                }
+            }
+            Message::MoveRight(dots) => {
+                self.change(|settings| &mut settings.shift_right, dots.round() as i32);
+            }
+            Message::MoveDown(dots) => {
+                self.change(|settings| &mut settings.shift_down, dots.round() as i32);
+            }
+
+            Message::NavSelection(tag) => {
+                if let Some(page) = tag.as_deref().and_then(Page::from_tag) {
+                    self.page = page;
+                    self.find_printers(context);
+                }
+            }
+            Message::Navigate(tag) => {
+                if let Some(page) = Page::from_tag(tag) {
+                    self.page = page;
+                }
+            }
+            Message::PaneChanged(open) => self.pane_open = open,
+            Message::WindowResized(size) => self.window_width = size.width,
+            Message::ColorScheme(dark) => self.is_dark = dark,
+
+            Message::State(state) => self.follow(state),
+            Message::Connect => self.connect(context),
+            Message::StatusExpired(round) => {
+                if round == self.status_round {
+                    self.status.clear();
+                }
+            }
+
+            Message::SettingsTabSelected(tab) => {
+                if self.settings_tab != tab {
+                    self.settings_tab = tab;
+                    self.status.clear();
+                }
+            }
+            Message::SetStartWithWindows(value) => {
+                if self.start_with_windows != value {
+                    match startup::set(value) {
+                        Ok(()) => self.start_with_windows = value,
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::SetStartMinimized(value) => {
+                self.change(|settings| &mut settings.start_minimized, value);
+            }
+            Message::SetCloseToTray(value) => {
+                self.change(|settings| &mut settings.close_to_tray, value);
+            }
+            Message::SetMinimizeToTray(value) => {
+                self.change(|settings| &mut settings.minimize_to_tray, value);
+            }
+            Message::SetCheckUpdates(value) => {
+                self.change(|settings| &mut settings.check_updates, value);
+            }
+            Message::SetAutoUpdate(value) => {
+                self.change(|settings| &mut settings.auto_update, value);
+            }
+            Message::CheckUpdates => {
+                // The answer appears next to the button.
+                self.update_known = true;
+                self.tell(&Command::CheckUpdate);
+            }
+            Message::InstallUpdate => self.tell(&Command::InstallUpdate),
+
+            Message::SetTheme(theme) => {
+                if AppSettings::is_valid_theme(theme) {
+                    self.change(|settings| &mut settings.theme, theme.into());
+                }
+            }
+            Message::SetFont(font) => {
+                if self.settings.font != font {
+                    match apply_font(font) {
+                        Ok(()) => {
+                            self.change(|settings| &mut settings.font, font.into());
+                        }
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Message::SetIconLibrary(library) => {
+                if self.change(|settings| &mut settings.icon_pack, library.into()) {
+                    icons::select(library, &self.settings.icon_type);
+                }
+            }
+            Message::SetIconType(kind) => {
+                if icons::has_both_types(&self.settings.icon_pack)
+                    && self.change(|settings| &mut settings.icon_type, kind.into())
+                {
+                    icons::select(&self.settings.icon_pack, kind);
+                }
+            }
+            Message::SetAccent(color) => {
+                let value = crate::color::to_hex((color.r, color.g, color.b));
+                if self.settings.accent_color != value {
+                    self.settings.accent_color = value;
+                    self.accent_changed = true;
+                    self.show_accent();
+                }
+            }
+            Message::OpenColorPicker => {
+                self.color_pick =
+                    Some(AppSettings::parse_accent(&self.settings.accent_color).unwrap_or(DEFAULT_ACCENT));
+            }
+            Message::ColorPicked(color) => {
+                self.color_pick = None;
+                if let Some(color) = color {
+                    self.handle(Message::SetAccent(color), context);
+                }
+            }
+            Message::AppearanceTick(high_contrast) => {
+                self.find_printers(context);
+                // Should the background process ever be gone, start it again.
+                if !settings::is_preview() && !window_state::is_leaving() {
+                    let background = link::background();
+                    if background.is_null() {
+                        instance::start_background();
+                    }
+                    // Without one, `connect` is still trying.
+                    if self.background != 0 && background as isize != self.background {
+                        self.connect(context);
+                    }
+                }
+                if std::mem::take(&mut self.accent_changed) {
+                    self.save_settings();
+                }
+                if high_contrast != self.high_contrast_color {
+                    self.high_contrast_color = high_contrast;
+                    self.show_accent();
+                }
+                context.spawn_background(|_| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    Message::AppearanceTick(crate::accent::high_contrast_color())
+                });
+            }
+
+            Message::OpenDataFolder => {
+                let opened = settings::config_path().and_then(|path| {
+                    let folder = path.parent().ok_or("Cannot locate the app data folder")?;
+                    std::fs::create_dir_all(folder).map_err(|_| "Cannot create the app data folder")?;
+                    open::that(folder).map_err(|_| "Cannot open the app data folder".to_owned())
+                });
+                self.status = opened.err().unwrap_or_default();
+            }
+            Message::ResetPreferences => self.confirm_reset = true,
+            Message::ResetDialogClosed(result) => {
+                // Reported again after one of the buttons closed it.
+                if !std::mem::take(&mut self.confirm_reset) || result != ContentDialogResult::Primary {
+                    return;
+                }
+                // The printer is not a preference.
+                self.settings = AppSettings { printer: self.settings.printer.take(), ..AppSettings::default() };
+                self.settings_writable = true;
+                self.status = "Settings restored to defaults".into();
+                icons::select(&self.settings.icon_pack, &self.settings.icon_type);
+                if let Err(error) = apply_font(&self.settings.font) {
+                    self.status = error;
+                }
+                self.show_accent();
+                self.save_settings();
+                window_state::set_hiding(self.settings.closes_to_tray(), self.settings.minimizes_to_tray());
+            }
+        }
+    }
+}
+
+impl Component for MainWindow {
+    type Input = ();
+    type Message = Message;
+
+    fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
+        let loaded = settings::load();
+        let settings_writable = loaded.is_ok();
+        let settings_error = loaded.as_ref().err().cloned();
+        let settings = loaded.unwrap_or_default();
+        let font_error = apply_font(&settings.font).err();
+        set_font_previews(fonts::previews());
+        icons::select(&settings.icon_pack, &settings.icon_type);
+        let high_contrast_color = crate::accent::high_contrast_color();
+        let accent_error =
+            crate::accent::set_accent(high_contrast_color.unwrap_or_else(|| configured_accent(&settings))).err();
+
+        let preview = settings::is_preview();
+        window_state::set_hiding(settings.closes_to_tray(), settings.minimizes_to_tray());
+        if !preview {
+            context.spawn_background(|_| Message::Connect);
+            context.spawn_background(|_| Message::Paired(bluetooth::paired()));
+        }
+        context.spawn_background(|_| Message::Fonts(text::fonts()));
+        let labels: Vec<_> = library::load().into_iter().map(Saved::new).collect();
+        let mut editor = Editor::default();
+        editor.open(labels.first().map_or_else(Label::new, |saved| saved.label.clone()));
+        if preview {
+            editor.select(std::env::var("LTF_SELECT").ok().and_then(|id| id.parse().ok()));
+        }
+        context.spawn_background(|_| {
+            std::thread::sleep(Duration::from_secs(3));
+            Message::AppearanceTick(crate::accent::high_contrast_color())
+        });
+
+        // Debug previews can open on another page or tab, by its name in small
+        // letters, or with a dialog.
+        let wanted = std::env::var("LTF_START_PAGE").ok().filter(|_| preview).unwrap_or_default();
+        let tab = views::SETTINGS_TABS.into_iter().map(|(name, ..)| name).find(|name| name.to_lowercase() == wanted);
+        let page = Page::ALL.into_iter().find(|page| page.tag().to_lowercase() == wanted);
+        let mut window = Self {
+            page: if tab.is_some() || matches!(wanted.as_str(), "picker" | "reset") {
+                Page::Settings
+            } else {
+                page.unwrap_or(Page::Editor)
+            },
+            pane_open: false,
+            window_width: 960.0,
+            is_dark: true,
+            color_pick: (wanted == "picker").then_some(DEFAULT_ACCENT),
+            confirm_reset: wanted == "reset",
+            settings,
+            settings_writable,
+            status: settings_error.or(font_error).or(accent_error).unwrap_or_default(),
+            expiring: String::new(),
+            status_round: 0,
+            start_with_windows: startup::is_enabled(),
+            state: State::default(),
+            background: 0,
+            update_known: false,
+            editor,
+            preview: EncodedImage::from_static(&[]),
+            has_ink: false,
+            item_problem: "",
+            saving: false,
+            labels,
+            deleting: None,
+            fonts: Vec::new(),
+            copies: 1,
+            paired: Vec::new(),
+            settings_tab: tab.unwrap_or("General"),
+            high_contrast_color,
+            accent_changed: false,
+        };
+        window.redraw();
+        window
+    }
+
+    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        self.handle(message, context);
+        self.expire_status(context);
+    }
+
+    fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+        context.window_title(WINDOW_TITLE);
+        // The color picker uses the same callback while it is open.
+        if self.color_pick.is_none() {
+            on_followed(context.callback(Message::Pointer));
+        }
+        context.on_window_size(context.callback(Message::WindowResized));
+        context.window_visuals(
+            WindowVisuals::new()
+                .client_size(960.0, 600.0)
+                .constraints(WindowConstraints {
+                    min_width: Some(760.0),
+                    min_height: Some(480.0),
+                    ..Default::default()
+                })
+                .theme(match self.settings.theme.as_str() {
+                    "light" => WindowTheme::Light,
+                    "system" => WindowTheme::System,
+                    _ => WindowTheme::Dark,
+                })
+                .backdrop(WindowBackdrop::Mica),
+        );
+        context.on_color_scheme(
+            context.callback(|scheme| Message::ColorScheme(scheme == ColorScheme::Dark)),
+        );
+
+        let items = Page::MENU.into_iter().map(|page| {
+            KeyedView::new(
+                page.tag(),
+                NavigationViewItem::new()
+                    .tag(page.tag())
+                    .is_selected(self.page == page)
+                    .slots([
+                        SlotView::new(NavigationViewItemSlot::Content, page.tag()),
+                        SlotView::new(NavigationViewItemSlot::Icon, page.icon().view()),
+                    ]),
+            )
+        });
+
+        let content = ScrollViewer::new()
+            .automation_id(format!("scroll-{}", self.page.tag()))
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .content(
+                // Transparent instead of empty, so clicks on free space register.
+                Border::new()
+                    .background(Color::transparent())
+                    .padding(layout::CONTENT_PADDING)
+                    .content(self.page_view(context)),
+            );
+
+        let settings_active = self.page == Page::Settings;
+        let footer = Button::new()
+            .style(ButtonStyle::Subtle)
+            .automation_name(Page::Settings.tag())
+            .width(if self.pane_open {
+                layout::OPEN_NAVIGATION_WIDTH - 8.0
+            } else {
+                layout::CLOSED_NAVIGATION_WIDTH - 8.0
+            })
+            .height(36.0)
+            .margin(Thickness::new(4.0, 2.0, 4.0, 4.0))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .horizontal_content_alignment(HorizontalAlignment::Left)
+            .on_click(context.message(Message::Navigate(Page::Settings.tag())))
+            .content(widgets::padded(
+                0.0,
+                StackPanel::new().orientation(Orientation::Horizontal).children((
+                    Border::new()
+                        .width(3.0)
+                        .height(16.0)
+                        .corner_radius(2.0)
+                        .background(if settings_active {
+                            Brush::Theme(ThemeBrush::Accent)
+                        } else {
+                            Brush::Solid(Color::transparent())
+                        })
+                        .content(View::empty()),
+                    Border::new()
+                        .margin(Thickness::new(8.0, 0.0, if self.pane_open { 16.0 } else { 0.0 }, 0.0))
+                        .content(widgets::small_icon(Icon::Settings)),
+                    widgets::middle(if self.pane_open { "Settings" } else { "" }),
+                )),
+            ));
+
+        let navigation = NavigationView::new()
+            .pane_display_mode(NavigationViewPaneDisplayMode::Left)
+            .open_pane_length(layout::OPEN_NAVIGATION_WIDTH)
+            .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+            .is_settings_visible(false)
+            .always_show_header(false)
+            .is_pane_open(self.pane_open)
+            .on_is_pane_open_changed(context.callback(Message::PaneChanged))
+            .on_selected_tag_changed(context.callback(Message::NavSelection))
+            .slots([
+                SlotView::collection(NavigationViewSlot::MenuItems, items),
+                SlotView::new(NavigationViewSlot::PaneFooter, footer),
+                SlotView::new(NavigationViewSlot::Content, content),
+            ]);
+        let mut layers = vec![navigation];
+        layers.extend(self.dialogs(context));
+        Grid::new().keyed_children(
+            layers
+                .into_iter()
+                .enumerate()
+                // Keyed by font, which applies to new controls only.
+                .map(|(index, layer)| KeyedView::new(format!("{index}-{}", self.settings.font), layer)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_titles_of_other_apps_are_not_taken() {
+        assert!(is_window_title(WINDOW_TITLE));
+        assert!(!is_window_title(&format!("{APP_NAME} Pro")));
+    }
+}
