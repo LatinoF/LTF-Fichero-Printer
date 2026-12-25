@@ -8,9 +8,11 @@ use std::sync::Arc;
 pub const WIDTH: i32 = 240;
 pub const HEIGHT: i32 = 112;
 
-/// The part that can be printed: the head is 12 mm wide, and the printer starts
-/// almost 2 mm after the left edge. The same is left free at the right.
-pub const PRINTABLE: Area = Area { x: 16, y: 8, w: 208, h: 96 };
+/// The part that can be printed: the head is 12 mm wide, and a print must be
+/// 4 mm shorter than its label. A longer one reaches the gap by which the
+/// printer finds the next label, which is then shifted. The head sits above the
+/// middle of the label, so a part of it stays unused to keep both sides equal.
+pub const PRINTABLE: Area = Area { x: 16, y: 12, w: 208, h: 88 };
 
 /// Smallest width and height of an item.
 pub const SMALLEST: i32 = 8;
@@ -227,7 +229,8 @@ impl Label {
         if matches!(kind, Kind::Shape { .. }) {
             for item in &mut self.items {
                 if !matches!(item.kind, Kind::Shape { .. }) {
-                    item.area = item.area.inside(10);
+                    // Close, but a QR code still gets three dots for each of its squares.
+                    item.area = item.area.inside(6);
                 }
             }
             return None;
@@ -246,8 +249,8 @@ impl Label {
                 Some(Area { w: all.h, ..all })
             }
             _ => {
-                item.area.h = 52;
-                Some(Area { y: area.y + 56, h: area.h - 56, ..area })
+                item.area.h = 48;
+                Some(Area { y: area.y + 52, h: area.h - 52, ..area })
             }
         }
     }
@@ -360,7 +363,7 @@ mod tests {
     fn new_items_do_not_cover_the_others_while_there_is_room() {
         let mut label = Label::new();
         let code = label.add(Kind::Qr { data: "x".into() });
-        assert_eq!(label.item(code).unwrap().area, Area { x: 72, y: 8, w: 96, h: 96 });
+        assert_eq!(label.item(code).unwrap().area, Area { x: 76, y: 12, w: 88, h: 88 });
         label.item_mut(code).unwrap().area.x = PRINTABLE.x;
         let words = label.add(text("Milk"));
         let (code, words) = (label.item(code).unwrap().area, label.item(words).unwrap().area);
@@ -383,7 +386,7 @@ mod tests {
             (label.item(words).unwrap().area, label.item(new).unwrap().area)
         };
         let (words, code) = areas(Kind::Qr { data: "x".into() });
-        assert_eq!(code, Area { x: 16, y: 8, w: 96, h: 96 });
+        assert_eq!(code, Area { x: 16, y: 12, w: 88, h: 88 });
         assert!(words.x > code.right() && words.right() == PRINTABLE.right());
         let (first, second) = areas(text("Eggs"));
         assert!(second.y > first.bottom() && second.bottom() == PRINTABLE.bottom());
@@ -400,10 +403,10 @@ mod tests {
         assert_eq!(label.item(id).unwrap().area, date);
         let (words, frame) = areas(Kind::Shape { form: Form::Rounded, thickness: 3, filled: false });
         assert_eq!(frame, PRINTABLE);
-        assert_eq!(words, Area { x: 26, y: 18, w: 188, h: 76 });
+        assert_eq!(words, Area { x: 22, y: 18, w: 196, h: 76 });
         // Several items move away from a frame as well.
         label.add(Kind::Shape { form: Form::Rounded, thickness: 3, filled: false });
-        assert!(label.items[1..].iter().all(|item| item.area.inside(10) == item.area));
+        assert!(label.items[1..].iter().all(|item| item.area.inside(6) == item.area));
     }
 
     #[test]

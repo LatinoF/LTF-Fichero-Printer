@@ -7,9 +7,11 @@ use image::{ImageEncoder, codecs::png};
 
 /// Dots of the print head, across the label.
 pub const HEAD: i32 = 96;
-/// The printer starts this many dots after the left edge of the label, measured
-/// on printed labels, which differ by some dots. See the test of the real printer.
-const START: i32 = 15;
+/// Where the head starts on the label, in dots from its left and top edge.
+/// Measured on printed labels; see the test of the real printer.
+const FIRST: (i32, i32) = (14, 4);
+/// Lines of a print, up to the end of what can be printed.
+const LINES: i32 = PRINTABLE.right() - FIRST.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bitmap {
@@ -206,15 +208,16 @@ pub fn draw(label: &Label) -> Bitmap {
     canvas
 }
 
-/// The lines for the print head, 12 bytes each. The label leaves the printer
-/// with its left edge first. `right` and `down` move the print, in dots.
+/// The lines for the print head, 12 bytes each, only as many as can be printed.
+/// The label leaves the printer with its left edge first. `right` and `down`
+/// move the print, in dots.
 pub fn lines(canvas: &Bitmap, right: i32, down: i32) -> Vec<u8> {
-    let mut data = Vec::with_capacity((WIDTH * HEAD / 8) as usize);
-    for line in 0..WIDTH {
+    let mut data = Vec::with_capacity((LINES * HEAD / 8) as usize);
+    for line in 0..LINES {
         for byte in 0..HEAD / 8 {
             let bits = (0..8).fold(0u8, |bits, bit| {
-                let x = line + START - right;
-                let y = PRINTABLE.y + HEAD - 1 - (byte * 8 + bit) - down;
+                let x = FIRST.0 + line - right;
+                let y = FIRST.1 + HEAD - 1 - (byte * 8 + bit) - down;
                 bits << 1 | u8::from(canvas.get(x, y))
             });
             data.push(bits);
@@ -238,18 +241,18 @@ mod tests {
     #[test]
     fn the_first_line_is_the_left_edge_and_the_first_dot_the_bottom() {
         // A corner at the bottom left of what can be printed.
-        let canvas = draw(&label(block(), Area { x: 16, y: 96, w: 8, h: 8 }));
+        let canvas = draw(&label(block(), Area { x: 16, y: 92, w: 8, h: 8 }));
         let data = lines(&canvas, 0, 0);
-        assert_eq!(data.len(), 240 * 12);
+        assert_eq!(data.len(), 210 * 12);
         let line = |number: usize| &data[number * 12..][..12];
-        assert!(line(0).iter().all(|byte| *byte == 0));
-        assert_eq!(line(1), [0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(line(8)[0], 0xff);
-        assert!(line(9).iter().all(|byte| *byte == 0));
+        assert!(line(1).iter().all(|byte| *byte == 0));
+        assert_eq!(line(2), [0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(line(9)[0], 0xff);
+        assert!(line(10).iter().all(|byte| *byte == 0));
         // Moved right by 2 and up by 3 dots.
         let data = lines(&canvas, 2, -3);
-        assert_eq!(data[2 * 12], 0);
-        assert_eq!(data[3 * 12..][..2], [0x1f, 0xe0]);
+        assert_eq!(data[3 * 12], 0);
+        assert_eq!(data[4 * 12..][..2], [0x1f, 0xe0]);
     }
 
     #[test]

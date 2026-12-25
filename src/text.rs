@@ -209,9 +209,14 @@ pub fn draw(text: &str, style: &Style, width: i32, height: i32) -> (Bitmap, bool
         return (result, false);
     };
     let cut = !whole || ink.w > width || ink.h > height;
-    // Across, the text stays where its alignment put it, moved in if it leaves
-    // the box; down, its ink is in the middle.
-    let x = (ink.x - around).min(width - ink.w).max(0);
+    // The middle is the one of the ink: the space fonts keep beside a letter
+    // would move it. Otherwise the text stays where its alignment put it, moved
+    // in if it leaves the box.
+    let x = match style.align {
+        Align::Center => (width - ink.w) / 2,
+        _ => (ink.x - around).min(width - ink.w),
+    }
+    .max(0);
     let y = (height - ink.h) / 2;
     for row in 0..ink.h {
         for column in 0..ink.w {
@@ -238,7 +243,7 @@ mod tests {
         assert!(!cut);
         assert!(ink.w > 200 || ink.h > 86, "{ink:?}");
         // In the middle, as far as whole dots allow.
-        assert!((ink.x - (220 - ink.right())).abs() <= 6, "{ink:?}");
+        assert!((ink.x - (220 - ink.right())).abs() <= 1, "{ink:?}");
         assert!((ink.y - (96 - ink.bottom())).abs() <= 1, "{ink:?}");
     }
 

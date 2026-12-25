@@ -522,12 +522,12 @@ mod tests {
     /// head and the millimetres since the first line: shows where a label is.
     fn ruler() -> Vec<u8> {
         use crate::{label::Style, raster::{Bitmap, HEAD}, text};
-        let mut all = Bitmap::from_fn(240, HEAD, |x, y| {
+        let mut all = Bitmap::from_fn(208, HEAD, |x, y| {
             let long = if x % 40 == 0 { 26 } else { 12 };
             !(2..HEAD - 2).contains(&y) || x % 8 == 0 && (HEAD / 2 - long / 2..HEAD / 2 + long / 2).contains(&y)
         });
         let style = Style { font: "Arial".into(), ..Style::default() };
-        for number in 0..15 {
+        for number in 0..13 {
             // Even ones above the marks, in two rows so they stay large.
             let (number, x) = (number * 2, number * 16);
             let (digits, _) = text::draw(&number.to_string(), &style, 24, 18);
@@ -540,7 +540,7 @@ mod tests {
                 }
             }
         }
-        (0..240 * HEAD / 8)
+        (0..208 * HEAD / 8)
             .map(|byte| {
                 let (x, first) = (byte / 12, HEAD - 1 - byte % 12 * 8);
                 (0..8).fold(0u8, |bits, bit| bits << 1 | u8::from(all.get(x, first - bit)))
@@ -550,7 +550,8 @@ mod tests {
 
     /// With the paired printer turned on, by hand:
     /// `cargo test the_real_printer -- --ignored --nocapture`. Uses up a label
-    /// only if `LTF_PRINT_LABEL` is set.
+    /// only if `LTF_PRINT_LABEL` is set, to `ruler` or
+    /// how many to print.
     #[test]
     #[ignore = "needs the printer"]
     fn the_real_printer_answers() {
@@ -577,7 +578,8 @@ mod tests {
                 std::fs::write(file, lines).unwrap();
                 return;
             }
-            worker.work(Task::Print(Job { address, lines, copies: 1, density: 1 }));
+            let copies = what.to_str().and_then(|what| what.parse().ok()).unwrap_or(1);
+            worker.work(Task::Print(Job { address, lines, copies, density: 1 }));
             println!("{:?} after {:?}", worker.status, start.elapsed());
             assert_eq!(worker.status.problem, "");
         }
