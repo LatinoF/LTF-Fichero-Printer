@@ -18,7 +18,7 @@ pub(super) const SYMBOLS: [&str; 49] = [
     "🍞", "🧀", "🥚", "🐟", "🍷", "☕", "💊", "🧹", "💻",
 ];
 
-fn symbol_pictures() -> &'static [EncodedImage] {
+pub(super) fn symbol_pictures() -> &'static [EncodedImage] {
     static PICTURES: std::sync::OnceLock<Vec<EncodedImage>> = std::sync::OnceLock::new();
     PICTURES.get_or_init(|| {
         let area = Area { x: 0, y: 0, w: 48, h: 48 };
@@ -78,22 +78,30 @@ impl MainWindow {
         (12.0 / self.label_scale()).ceil() as i32
     }
 
-    /// Pixels on the screen for each dot of the label.
+    /// Pixels of the screen for each dot of the label: whole ones, as otherwise
+    /// some dots look larger than others.
+    pub(super) fn label_pixels(&self) -> i32 {
+        let width = self.content_width() - PANEL - CARD_GAP - AROUND * 2.0 - 2.0;
+        ((width * self.screen_scale / f64::from(WIDTH)) as i32).clamp(1, 8)
+    }
+
+    /// Units of the window for each dot of the label.
     pub(super) fn label_scale(&self) -> f64 {
-        // A little less, so rounding never cuts the edge of the paper.
-        let width = self.content_width() - PANEL - CARD_GAP - AROUND * 2.0 - 8.0;
-        (width / f64::from(WIDTH)).clamp(0.5, 4.0)
+        f64::from(self.label_pixels()) / self.screen_scale
     }
 
     pub(super) fn editor_page(&self, ctx: &Ctx) -> View {
+        let active = self.active();
+        let status = if self.status.is_empty() { self.printer_note() } else { self.status.clone() };
         let header = split_row(
-            page_header("Editor", &self.status),
+            page_header("Editor", &status),
             horizontal(
                 4.0,
                 vec![
-                    key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", self.editor.can_undo(), false, Message::Undo),
-                    key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", self.editor.can_redo(), false, Message::Redo),
+                    key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), false, Message::Undo),
+                    key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), false, Message::Redo),
                     icon_button(ctx, Icon::Add, "New label", !self.editor.label.is_empty(), false, Message::NewLabel),
+                    self.print_controls(ctx),
                 ],
             ),
         );
@@ -106,13 +114,25 @@ impl MainWindow {
             ("Picture", Icon::Picture, 44.0),
             ("Shape", Icon::Shape, 39.0),
         ]
-        .map(|(id, icon, text)| Tab { id, label: id.into(), name: format!("Add {id}"), icon, text });
-        let tools = tab_bar(ctx, &tools, "", self.content_width(), Message::Add, self.is_dark, false);
-        let left = stack(vec![self.label_card(), self.print_card(ctx)]);
-        let selected = self.editor.item();
+        .map(|(id, icon, text)| Tab { id, label: id.into(), name: format!("New {id}"), icon, text });
+        let making = self.draft.as_ref().map_or("", |draft| draft.tool);
+        let tools = tab_bar(ctx, &tools, making, self.content_width(), Message::Make, self.is_dark, false);
+        let below = match &self.draft {
+            Some(draft) => self.draft_card(ctx, draft),
+            None => self.layers_card(ctx),
+        };
+        let below = StackPanel::new().keyed_children([KeyedView::new(u64::from(self.draft.is_some()), below)]);
+        let left = stack(vec![self.label_card(), below]);
+        let selected = active.item();
+        let label = &self.editor.label.id;
         // Built anew for each item, so no field shows the value of another.
+        let key = match (&self.draft, selected) {
+            (Some(_), _) => format!("new-{}", self.drafts),
+            (None, Some(item)) => format!("{label}-{}", item.id),
+            (None, None) => label.clone(),
+        };
         let panel = StackPanel::new().keyed_children([KeyedView::new(
-            selected.map_or_else(|| self.editor.label.id.clone(), |item| format!("{}-{}", self.editor.label.id, item.id)),
+            key,
             match selected {
                 Some(item) => self.item_panel(ctx, item),
                 None => self.label_panel(ctx),
@@ -126,9 +146,33 @@ impl MainWindow {
                 .column_spacing(CARD_GAP)
                 .children((
                     Border::new().grid_column(0).vertical_alignment(VerticalAlignment::Top).content(left),
-                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(stack(vec![self.layers_card(ctx), panel])),
+                    Border::new().grid_column(1).vertical_alignment(VerticalAlignment::Top).content(panel),
                 )),
         ])
+    }
+
+    /// What to do with something new: nothing of it is on the label yet.
+    fn draft_card(&self, ctx: &Ctx, draft: &Draft) -> View {
+        let note = match draft.tool {
+            _ if draft.visible => "This is a preview. Move it, resize it, and change its settings, then add it.",
+            "Text" => "Write the text and choose its style on the right.",
+            "Date" => "Choose on the right how the date is written.",
+            "Symbol" => "Choose a symbol on the right.",
+            "QR code" => "Enter a link or text on the right.",
+            "Barcode" => "Enter the number or text on the right.",
+            "Shape" => "Choose a shape on the right.",
+            _ => "Nothing to see with these settings.",
+        };
+        let actions = horizontal(
+            8.0,
+            vec![
+                command(ctx, Icon::Cancel, "Cancel", None, true, Message::CancelDraft),
+                command(ctx, Icon::Add, "Add to label", Some(ButtonStyle::Accent), draft.visible, Message::AddDraft),
+            ],
+        );
+        let title = middle(format!("New {}", if draft.tool == "QR code" { "QR code".into() } else { draft.tool.to_lowercase() }))
+            .font_weight(FontWeight::SEMI_BOLD);
+        card(split_row(stack_spaced(2.0, vec![title.into(), dim(note)]), actions))
     }
 
     /// The label, on which items are selected, moved, and resized.
@@ -149,15 +193,16 @@ impl MainWindow {
             place(Area::default(), Border::new()),
         ];
         let mut handles = Vec::new();
-        if let Some(item) = self.editor.item() {
+        let shown = self.draft.as_ref().is_none_or(|draft| draft.visible);
+        if let Some(item) = self.shown().item().filter(|_| shown) {
             const HANDLE: f64 = 10.0;
             layers[1] = place(item.area, Border::new().border_brush(ThemeBrush::Accent).border_thickness(1.5));
             let reach = self.reach();
-            let shown = editor::handles(item.area).into_iter().filter(|((across, down), _)| {
+            let handled = editor::handles(item.area).into_iter().filter(|((across, down), _)| {
                 (*across != 0 || editor::has_middle_handles(item.area, reach, true))
                     && (*down != 0 || editor::has_middle_handles(item.area, reach, false))
             });
-            handles.extend(shown.map(|(sides, (x, y))| KeyedView::new(format!("{sides:?}"), Border::new()
+            handles.extend(handled.map(|(sides, (x, y))| KeyedView::new(format!("{sides:?}"), Border::new()
                 .automation_id("overlay")
                 .width(HANDLE)
                 .height(HANDLE)
@@ -190,16 +235,14 @@ impl MainWindow {
         )
     }
 
-    fn print_card(&self, ctx: &Ctx) -> View {
+    fn print_controls(&self, ctx: &Ctx) -> View {
         let state = &self.state.printer;
-        let printer = self.settings.printer.as_ref();
-        let name = printer.map_or("Printer", |printer| printer.name.as_str());
         let action = if state.is_printing() {
             command(ctx, Icon::Cancel, "Stop", None, true, Message::CancelPrint)
-        } else if printer.is_none() {
+        } else if self.settings.printer.is_none() {
             command(ctx, Icon::Printer, "Choose printer", Some(ButtonStyle::Accent), true, Message::Print)
         } else {
-            let ready = self.has_ink && !state.is_busy();
+            let ready = self.has_ink && !state.is_busy() && self.draft.is_none();
             command(ctx, Icon::Printer, "Print", Some(ButtonStyle::Accent), ready, Message::Print)
         };
         let copies = NumberBox::new()
@@ -209,26 +252,27 @@ impl MainWindow {
             .maximum(99.0)
             .value(f64::from(self.copies))
             .on_value_changed(ctx.callback(Message::Copies));
-        setting_with_note(
-            name,
-            &self.printer_note(),
-            horizontal(10.0, vec![middle("Copies").into(), copies.into(), action]),
-        )
+        horizontal(10.0, vec![Border::new().width(4.0).content(View::empty()), middle("Copies").into(), copies.into(), action])
     }
 
     fn label_panel(&self, ctx: &Ctx) -> View {
         let label = &self.editor.label;
-        card(named(
+        let name = named(
             "Name of the label",
             text_field("Name of the label", &label.title(), &label.name, ctx.callback(Message::Rename)),
-        ))
+        );
+        let mut parts = vec![name];
+        if !label.is_empty() {
+            parts.push(dim("Select something on the label to change it."));
+        }
+        card(stack_spaced(12.0, parts))
     }
 
     /// Everything on the label, the one in front first.
     fn layers_card(&self, ctx: &Ctx) -> View {
         let items = &self.editor.label.items;
         if items.is_empty() {
-            return card(dim("Add something from the bar above, or drag a picture here."));
+            return card(dim("The label is empty. Choose something from the bar above, or drag a picture here."));
         }
         let one = self.editor.selected.is_some();
         let header = split_row(
@@ -270,7 +314,7 @@ impl MainWindow {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Left)
                 .on_click(ctx.message(Message::Select(Some(item.id))))
-                .content(padded_xy(8.0, 0.0, horizontal(10.0, vec![small_icon(icon), middle(text).max_width(150.0).into()])));
+                .content(padded_xy(8.0, 0.0, horizontal(10.0, vec![small_icon(icon), middle(text).max_width(300.0).into()])));
             let delete = key_button(ctx, Icon::Delete, &format!("Delete {name}"), "Del", true, false, Message::Remove(item.id));
             // A new one for each state, as an existing icon keeps its color.
             KeyedView::new(
@@ -292,24 +336,38 @@ impl MainWindow {
         let toggle = |name: &str, value: bool, change: fn(bool) -> Change| {
             split_row(middle(name).into(), switch(name, value, ctx.callback(move |value| edit(change(value)))))
         };
-        let text = |name: &str, value: &str| -> View {
+        // A new field can be written in at once.
+        let hint = if self.draft.is_some() { "focus" } else { "field" };
+        let text = |name: &str, example: &str, value: &str| -> View {
             TextBox::new()
                 .automation_name(name)
+                .automation_id(hint)
+                .placeholder_text(example)
                 .text(value)
                 .on_text_changed(ctx.callback(move |text| edit(Change::Text(text))))
                 .into()
         };
+        let decided = self.draft.as_ref().is_none_or(|draft| draft.decided);
         // With a name each: when a line comes or goes, the controls below it must
         // stay the same ones. New ones report their value as a change, which can
         // bring the line back, and so on without end.
-        let mut parts = Vec::new();
+        let mut parts = vec![("name", middle(item.kind.name()).font_weight(FontWeight::SEMI_BOLD).into())];
         if !self.item_problem.is_empty() {
             parts.push(("problem", dim(self.item_problem)));
         }
+        let finish = |parts: Vec<(&'static str, View)>| {
+            card(
+                StackPanel::new()
+                    .spacing(12.0)
+                    .keyed_children(parts.into_iter().map(|(key, part)| KeyedView::new(key.to_owned(), part))),
+            )
+        };
         match &item.kind {
             Kind::Text { text, style } => {
                 parts.push(("text", TextBox::new()
                         .automation_name("Text")
+                        .automation_id(hint)
+                        .placeholder_text("Write here")
                         .accepts_return(true)
                         .text_wrapping(TextWrapping::Wrap)
                         .min_height(56.0)
@@ -323,13 +381,16 @@ impl MainWindow {
                 parts.extend(self.style_parts(ctx, id, style));
             }
             Kind::Date { format, days, style } => {
-                const FORMATS: &[(DateFormat, &str)] = &[
-                    (DateFormat::DayMonthYear, "Day / month / year"),
-                    (DateFormat::MonthDayYear, "Month / day / year"),
-                    (DateFormat::YearMonthDay, "Year - month - day"),
-                    (DateFormat::Words, "With the month's name"),
-                ];
-                parts.push(("format", pick(ctx, "Date format", FORMATS, *format, move |value| edit(Change::Format(value)))));
+                const FORMATS: [DateFormat; 4] =
+                    [DateFormat::DayMonthYear, DateFormat::MonthDayYear, DateFormat::YearMonthDay, DateFormat::Words];
+                let tiles = FORMATS.map(|one| {
+                    let text = date_text(today(), *days, one);
+                    Tile { name: text.clone(), active: decided && one == *format, change: Change::Format(one), content: middle(text).into() }
+                });
+                parts.push(("format", tile_grid(ctx, id, 2, (114.0, 34.0), None, tiles)));
+                if !decided {
+                    return finish(parts);
+                }
                 parts.push(("days", split_row(middle("Days from today").into(),
                     NumberBox::new()
                         .automation_name("Days from today")
@@ -345,31 +406,55 @@ impl MainWindow {
                 parts.extend(self.style_parts(ctx, id, style));
             }
             Kind::Symbol { glyph } => parts.push(("symbols", symbol_grid(ctx, id, glyph))),
-            Kind::Qr { data } => parts.push(("text", text("Link or text", data))),
+            Kind::Qr { data } => parts.push(("text", text("Link or text", "https://…", data))),
             Kind::Barcode { data, symbology, caption } => {
                 const KINDS: &[(Symbology, &str)] = &[
                     (Symbology::Code128, "Code 128"),
                     (Symbology::Ean13, "EAN-13"),
                     (Symbology::Ean8, "EAN-8"),
                 ];
-                parts.push(("text", text("Number or text", data)));
+                parts.push(("text", text("Number or text", "Number or text", data)));
                 parts.push(("kind", pick(ctx, "Kind of barcode", KINDS, *symbology, move |value| edit(Change::Symbology(value)))));
                 parts.push(("caption", toggle("Text below", *caption, Change::Caption)));
             }
-            Kind::Picture { photo, level, .. } => {
-                const KINDS: &[(bool, &str)] = &[(true, "Photo"), (false, "Drawing")];
-                parts.push(("picture", button(ctx, Icon::Picture, "Another picture", Message::ChoosePicture(Some(id)))));
-                parts.push(("kind", pick(ctx, "Kind of picture", KINDS, *photo, move |value| edit(Change::Photo(value)))));
+            Kind::Picture { look, level, .. } => {
+                let tiles = LOOKS.iter().zip(&self.looks).map(|((one, name), picture)| Tile {
+                    name: (*name).into(),
+                    active: one == look,
+                    change: Change::Look(*one),
+                    content: stack_spaced(
+                        2.0,
+                        vec![
+                            Image::new().source_data(picture.clone()).width(64.0).height(58.0).stretch(Stretch::Uniform).into(),
+                            TextBlock::new()
+                                .text(*name)
+                                .font_size(12.0)
+                                .foreground(Color::rgb(20, 20, 20))
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .into(),
+                        ],
+                    ),
+                });
+                parts.push(("look", tile_grid(ctx, id, 3, (75.0, 84.0), Some(PAPER), tiles)));
                 parts.push(("level", slide(ctx, "Darkness", (0, 100), *level, move |value| edit(Change::Level(value)))));
             }
             Kind::Shape { form, thickness, filled } => {
-                const FORMS: &[(Form, &str)] = &[
+                const FORMS: [(Form, &str); 4] = [
                     (Form::Rounded, "Rounded frame"),
                     (Form::Rectangle, "Frame"),
                     (Form::Ellipse, "Ellipse"),
                     (Form::Line, "Line"),
                 ];
-                parts.push(("form", pick(ctx, "Form", FORMS, *form, move |value| edit(Change::Form(value)))));
+                let tiles = FORMS.iter().zip(form_pictures()).map(|((one, name), picture)| Tile {
+                    name: (*name).into(),
+                    active: decided && one == form,
+                    change: Change::Form(*one),
+                    content: Image::new().source_data(picture.clone()).width(36.0).height(24.0).stretch(Stretch::Uniform).into(),
+                });
+                parts.push(("form", tile_grid(ctx, id, 4, (55.0, 40.0), Some(PAPER), tiles)));
+                if !decided {
+                    return finish(parts);
+                }
                 if *form != Form::Line {
                     parts.push(("filled", toggle("Filled", *filled, Change::Filled)));
                 }
@@ -387,11 +472,7 @@ impl MainWindow {
                 on(Icon::Invert, "White on black", item.inverted, Change::Invert),
             ],
         )));
-        card(
-            StackPanel::new()
-                .spacing(12.0)
-                .keyed_children(parts.into_iter().map(|(key, part)| KeyedView::new(key.to_owned(), part))),
-        )
+        finish(parts)
     }
 
     /// Font, size, and alignment.
@@ -441,40 +522,93 @@ impl MainWindow {
     }
 }
 
-/// All symbols, drawn as they print.
-fn symbol_grid(ctx: &Ctx, id: u64, selected: &str) -> View {
-    const COLUMNS: usize = 7;
-    const TILE: f64 = 30.0;
-    let tiles = SYMBOLS.iter().zip(symbol_pictures()).enumerate().map(|(index, (glyph, picture))| {
-        let active = *glyph == selected;
+/// The looks of a picture, with their names.
+pub(super) const LOOKS: [(Look, &str); 3] =
+    [(Look::Drawing, "Drawing"), (Look::Photo, "Photo"), (Look::Solid, "Solid")];
+
+const PAPER: Color = Color::rgb(255, 255, 255);
+
+fn form_pictures() -> &'static [EncodedImage] {
+    static PICTURES: std::sync::OnceLock<Vec<EncodedImage>> = std::sync::OnceLock::new();
+    PICTURES.get_or_init(|| {
+        [Form::Rounded, Form::Rectangle, Form::Ellipse, Form::Line]
+            .into_iter()
+            .map(|form| {
+                let kind = Kind::Shape { form, thickness: 4, filled: false };
+                let item = Item { id: 0, area: Area { x: 0, y: 0, w: 72, h: 48 }, turns: 0, inverted: false, kind };
+                EncodedImage::new(raster::draw_item(&item).0.png(1))
+            })
+            .collect()
+    })
+}
+
+/// One of several choices that are shown instead of named.
+struct Tile {
+    name: String,
+    active: bool,
+    change: Change,
+    content: View,
+}
+
+fn tile_grid(
+    ctx: &Ctx,
+    id: u64,
+    columns: usize,
+    (width, height): (f64, f64),
+    background: Option<Color>,
+    tiles: impl IntoIterator<Item = Tile>,
+) -> View {
+    let tiles: Vec<_> = tiles.into_iter().collect();
+    let rows = tiles.len().div_ceil(columns);
+    let tiles = tiles.into_iter().enumerate().map(|(index, tile)| {
         let look = Border::new()
-            .width(TILE)
-            .height(TILE)
+            .width(width)
+            .height(height)
             .corner_radius(4.0)
-            .background(Color::rgb(255, 255, 255))
-            .border_brush(ThemeBrush::Accent)
-            .border_thickness(if active { 2.0 } else { 0.0 })
+            .background(match background {
+                Some(color) => Brush::Solid(color),
+                None => Brush::Theme(ThemeBrush::CardBackground),
+            })
+            .border_brush(if tile.active { ThemeBrush::Accent } else { ThemeBrush::CardStroke })
+            .border_thickness(if tile.active { 2.0 } else { 1.0 })
             // Covers the padding and border of the button.
             .margin(Thickness::new(-12.0, -6.0, -12.0, -7.0))
-            .content(Image::new().source_data(picture.clone()).width(20.0).height(20.0).stretch(Stretch::Uniform));
+            .content(
+                Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(tile.content),
+            );
         KeyedView::new(
             index as u64,
-            Border::new().grid_column((index % COLUMNS) as i32).grid_row((index / COLUMNS) as i32).content(
+            Border::new().grid_column((index % columns) as i32).grid_row((index / columns) as i32).content(
                 Button::new()
                     .style(ButtonStyle::Subtle)
-                    .automation_name(if active { format!("{glyph}, selected") } else { (*glyph).to_owned() })
+                    .automation_name(if tile.active { format!("{}, selected", tile.name) } else { tile.name.clone() })
                     .min_width(0.0)
-                    .width(TILE)
-                    .height(TILE)
-                    .on_click(ctx.message(Message::Edit(id, Change::Glyph((*glyph).into()))))
-                    .content(look),
+                    .width(width)
+                    .height(height)
+                    .on_click(ctx.message(Message::Edit(id, tile.change)))
+                    .content(look)
+                    .tooltip(tile.name),
             ),
         )
     });
     Grid::new()
-        .columns(vec![GridLength::Auto; COLUMNS])
-        .column_spacing(3.0)
-        .rows(vec![GridLength::Auto; SYMBOLS.len().div_ceil(COLUMNS)])
-        .row_spacing(3.0)
+        .columns(vec![GridLength::Auto; columns])
+        .column_spacing(4.0)
+        .rows(vec![GridLength::Auto; rows])
+        .row_spacing(4.0)
         .keyed_children(tiles)
+}
+
+/// All symbols, drawn as they print.
+fn symbol_grid(ctx: &Ctx, id: u64, selected: &str) -> View {
+    let tiles = SYMBOLS.iter().zip(symbol_pictures()).map(|(glyph, picture)| Tile {
+        name: (*glyph).into(),
+        active: *glyph == selected,
+        change: Change::Glyph((*glyph).into()),
+        content: Image::new().source_data(picture.clone()).width(20.0).height(20.0).stretch(Stretch::Uniform).into(),
+    });
+    tile_grid(ctx, id, 7, (30.0, 30.0), Some(PAPER), tiles)
 }

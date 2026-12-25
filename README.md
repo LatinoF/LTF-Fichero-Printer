@@ -25,7 +25,8 @@
 - **Text** in every font of the PC, sized by itself to fill its place.
 - **QR codes and barcodes**: Code 128, EAN-13, and EAN-8, drawn in whole dots so they stay sharp.
 - **Dates**: today's or some days later, always up to date when printed.
-- **Symbols, pictures, and shapes**: photos are turned into dots, frames and lines can have any thickness.
+- **Symbols, pictures, and shapes**: pictures become clear black dots as a drawing, a photo, or solid black, frames and lines can have any thickness.
+- **Preview first**: something new is set up and placed before it is added to the label.
 - **Layers**: a list of everything on the label, to select, reorder, and delete.
 - **Moving and resizing** with the mouse or the arrow keys, with undo and redo.
 - **Drag and drop**: drop pictures from Explorer onto the editor.

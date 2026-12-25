@@ -1,3 +1,8 @@
+## v1.1.1 - 2026-12-26
+- **Type:** patch
+- **Description:** Reworked editor: something new is set up with a preview before it is added, settings have their own column, layers are below the label, and Print is at the top.
+- **Notes:** Pictures are much clearer, with a choice of drawing, photo, or solid. The label on the screen has sharp, even dots.
+
 ## v1.1.0 - 2026-12-26
 - **Type:** minor
 - **Description:** Easier editor: a list of all layers to select, reorder, and delete, keyboard shortcuts, and pictures can be dropped onto the label.

@@ -46,6 +46,16 @@ impl Area {
         self.x < other.right() && other.x < self.right() && self.y < other.bottom() && other.y < self.bottom()
     }
 
+    /// The largest area of this shape in the middle of it.
+    pub fn fit(self, (w, h): (i32, i32)) -> Self {
+        let (w, h) = if w * self.h > h * self.w {
+            (self.w, (self.w * h / w).max(SMALLEST))
+        } else {
+            ((self.h * w / h).max(SMALLEST), self.h)
+        };
+        Self { x: self.x + (self.w - w) / 2, y: self.y + (self.h - h) / 2, w, h }
+    }
+
     /// The part of it that keeps this distance from the edge of the print.
     fn inside(self, distance: i32) -> Self {
         let all = PRINTABLE;
@@ -121,6 +131,32 @@ pub enum DateFormat {
     Words,
 }
 
+/// How a picture is turned into black dots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Look {
+    /// Only its lines and dark parts.
+    Drawing,
+    /// Dots of different density for its shades.
+    Photo,
+    /// Every part either black or white.
+    Solid,
+}
+
+/// Until 1.1.0 it was only a photo or not.
+fn look<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Look, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Photo(bool),
+        Look(Look),
+    }
+    Ok(match Stored::deserialize(from)? {
+        Stored::Photo(true) => Look::Photo,
+        Stored::Photo(false) => Look::Solid,
+        Stored::Look(look) => look,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Text { text: String, style: Style },
@@ -130,7 +166,12 @@ pub enum Kind {
     Qr { data: String },
     Barcode { data: String, symbology: Symbology, caption: bool },
     /// A gray PNG in base64, so a label is one file.
-    Picture { data: Arc<str>, photo: bool, level: i32 },
+    Picture {
+        data: Arc<str>,
+        #[serde(alias = "photo", deserialize_with = "look")]
+        look: Look,
+        level: i32,
+    },
     Shape { form: Form, thickness: i32, filled: bool },
 }
 
@@ -144,6 +185,24 @@ impl Kind {
             Self::Barcode { .. } => "Barcode",
             Self::Picture { .. } => "Picture",
             Self::Shape { .. } => "Shape",
+        }
+    }
+
+    /// Whether what it shows was not entered yet.
+    pub fn is_blank(&self) -> bool {
+        match self {
+            Self::Text { text: data, .. } | Self::Qr { data } | Self::Barcode { data, .. } | Self::Symbol { glyph: data } => {
+                data.trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// Width and height of what has a shape of its own.
+    fn shape(&self) -> (i32, i32) {
+        match self {
+            Self::Picture { data, .. } => crate::picture::size(data).unwrap_or((1, 1)),
+            _ => (1, 1),
         }
     }
 
@@ -219,6 +278,7 @@ impl Label {
         let id = self.items.iter().map(|item| item.id).max().unwrap_or_default() + 1;
         let shape = matches!(kind, Kind::Shape { .. });
         let area = self.make_room(&kind).unwrap_or_else(|| if shape { PRINTABLE } else { self.place(&kind) });
+        let area = if matches!(kind, Kind::Picture { .. }) { area.fit(kind.shape()) } else { area };
         let item = Item { id, area, turns: 0, inverted: false, kind };
         // A frame goes around the others, and behind them they can be clicked.
         self.items.insert(if shape { 0 } else { self.items.len() }, item);
@@ -291,9 +351,7 @@ impl Label {
         if wide {
             return free;
         }
-        let side = free.w.min(free.h);
-        // Beside something it stays close to the edge, alone in the middle.
-        Area { x: free.x + (free.w - side) / 2, y: free.y + (free.h - side) / 2, w: side, h: side }
+        free.fit(kind.shape())
     }
 }
 
@@ -425,8 +483,11 @@ mod tests {
     fn a_label_survives_its_file() {
         let mut label = Label::new();
         label.add(text("Ñandú\n2"));
-        label.add(Kind::Picture { data: "aGk=".into(), photo: true, level: 50 });
+        label.add(Kind::Picture { data: "aGk=".into(), look: Look::Photo, level: 50 });
         let file = serde_json::to_string(&label).unwrap();
         assert_eq!(serde_json::from_str::<Label>(&file).unwrap(), label);
+        // As older versions wrote it.
+        let old = file.replace(r#""look":"Photo""#, r#""photo":true"#);
+        assert!(old != file && serde_json::from_str::<Label>(&old).unwrap() == label);
     }
 }

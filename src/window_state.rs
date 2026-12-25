@@ -258,6 +258,12 @@ mod native {
         true
     }
 
+    /// Pixels of the screen for each unit of the window.
+    pub fn scale() -> f64 {
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window()) };
+        if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
+    }
+
     /// Whether files can be dropped now. The framework has events for this too,
     /// but in unpackaged apps Windows often never reports them.
     pub fn accept_files(accept: bool) {
@@ -298,4 +304,4 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{accept_files, attach, ends_app, is_leaving, set_hiding, window};
+pub use native::{accept_files, attach, ends_app, is_leaving, scale, set_hiding, window};

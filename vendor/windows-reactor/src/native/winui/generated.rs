@@ -1188,6 +1188,10 @@ pub fn set_property(
                 .map_err(native_error)
         }
         (Handle::TextBox(control), PropertyId::TextBoxText, PropertyValue::Str(value)) => {
+            // Before it accepts returns, a field keeps only the first line.
+            if value.contains('\r') {
+                control.SetAcceptsReturn(true).map_err(native_error)?;
+            }
             let other = control.Text().is_ok_and(|text| text != *value);
             control.SetText(value).map_err(native_error)?;
             if other {

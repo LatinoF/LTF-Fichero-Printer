@@ -2141,6 +2141,20 @@ pub(super) fn apply_hint(element: &FrameworkElement, id: &str) {
         return;
     }
     match id {
+        // Has the focus as soon as it is shown.
+        "focus" => {
+            let _ = element.cast::<IFrameworkElement>().and_then(|field| {
+                let loaded = field.Loaded(|sender, _| {
+                    if let Some(sender) = sender.as_ref()
+                        && let Ok(field) = sender.cast::<UIElement>()
+                    {
+                        let _ = field.Focus(FocusState::Programmatic);
+                    }
+                })?;
+                let _ = loaded.into_token();
+                Ok(())
+            });
+        }
         "icon-field" => {
             let _ = hide_own_text(element);
             if let Ok(control) = element.cast::<IControl>() {

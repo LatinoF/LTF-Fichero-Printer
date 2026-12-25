@@ -3,7 +3,6 @@
 
 use crate::label::*;
 use std::mem::{discriminant, take};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Steps that can be undone.
@@ -29,8 +28,7 @@ pub enum Change {
     Glyph(String),
     Symbology(Symbology),
     Caption(bool),
-    Picture(Arc<str>),
-    Photo(bool),
+    Look(Look),
     Level(i32),
     Form(Form),
     Thickness(i32),
@@ -79,8 +77,7 @@ impl Change {
             (Self::Glyph(new), Kind::Symbol { glyph }) => *glyph = new,
             (Self::Symbology(new), Kind::Barcode { symbology, .. }) => *symbology = new,
             (Self::Caption(new), Kind::Barcode { caption, .. }) => *caption = new,
-            (Self::Picture(new), Kind::Picture { data, .. }) => *data = new,
-            (Self::Photo(new), Kind::Picture { photo, .. }) => *photo = new,
+            (Self::Look(new), Kind::Picture { look, .. }) => *look = new,
             (Self::Level(new), Kind::Picture { level, .. }) => *level = new.clamp(0, 100),
             (Self::Form(new), Kind::Shape { form, .. }) => *form = new,
             (Self::Thickness(new), Kind::Shape { thickness, .. }) => *thickness = new.clamp(1, 56),
@@ -109,6 +106,8 @@ struct Drag {
     /// bottom one. None of them moves the item.
     sides: (i32, i32),
     moved: bool,
+    /// It began beside the only item, so nothing moves.
+    idle: bool,
     /// What a click without a movement selects.
     click: Option<u64>,
 }
@@ -117,6 +116,8 @@ struct Drag {
 pub struct Editor {
     pub label: Label,
     pub selected: Option<u64>,
+    /// The only item that can be selected and changed, while it is being made.
+    only: Option<u64>,
     past: Vec<Label>,
     future: Vec<Label>,
     /// The change that goes on if the next one is of the same kind.
@@ -153,7 +154,7 @@ impl Editor {
     }
 
     pub fn select(&mut self, id: Option<u64>) {
-        self.selected = id.filter(|id| self.label.item(*id).is_some());
+        self.selected = self.only.or(id).filter(|id| self.label.item(*id).is_some());
         self.current = None;
     }
 
@@ -161,6 +162,20 @@ impl Editor {
         let before = self.label.clone();
         self.selected = Some(self.label.add(kind));
         self.remember(before);
+    }
+
+    /// The label with one more item, to try it out.
+    pub fn with_new(&self, kind: Kind) -> Self {
+        let mut label = self.label.clone();
+        let id = Some(label.add(kind));
+        Self { label, selected: id, only: id, ..Self::default() }
+    }
+
+    /// Takes over the label with the new item, as one step.
+    pub fn accept(&mut self, new: Self) {
+        let before = std::mem::replace(&mut self.label, new.label);
+        self.remember(before);
+        self.select(new.only);
     }
 
     /// Puts a copy in front, a little beside what is at its place.
@@ -275,7 +290,7 @@ impl Editor {
     /// What is at this place: the one in front, but a frame only at its line or
     /// if there is nothing in it, and at last something that is close.
     fn hit(&self, x: i32, y: i32, reach: i32) -> Option<&Item> {
-        let items = || self.label.items.iter().rev();
+        let items = || self.label.items.iter().rev().filter(|item| self.only.is_none_or(|only| only == item.id));
         items()
             .find(|item| item.area.contains(x, y) && on_ink(item, x, y, reach))
             .or_else(|| items().find(|item| item.area.contains(x, y)))
@@ -311,6 +326,7 @@ impl Editor {
                 area: self.item().map(|item| item.area).unwrap_or_default(),
                 sides: sides.unwrap_or_default(),
                 moved: false,
+                idle: self.only.is_some() && sides.is_none() && click.is_none(),
                 click,
             });
             return false;
@@ -318,14 +334,22 @@ impl Editor {
         let (Some(id), Some(drag)) = (self.selected, &mut self.drag) else { return false };
         let (dx, dy) = (x - drag.from.0, y - drag.from.1);
         // A click with an unsteady hand moves nothing.
-        if !drag.moved && dx.abs() < 2 && dy.abs() < 2 {
+        if drag.idle || !drag.moved && dx.abs() < 2 && dy.abs() < 2 {
             return false;
         }
         let first = !drag.moved;
-        let area = if drag.sides == (0, 0) { moved(drag.area, dx, dy) } else { resized(drag.area, drag.sides, dx, dy) };
+        let (old, sides) = (drag.area, drag.sides);
+        let mut area = if sides == (0, 0) { moved(old, dx, dy) } else { resized(old, sides, dx, dy) };
         drag.moved = true;
         let before = first.then(|| self.label.clone());
         let Some(item) = self.label.item_mut(id) else { return false };
+        // At its corners a picture keeps its shape.
+        if sides.0 != 0 && sides.1 != 0 && matches!(item.kind, Kind::Picture { .. }) {
+            let Area { w, h, .. } = area.fit((old.w, old.h));
+            let x = if sides.0 < 0 { area.right() - w } else { area.x };
+            let y = if sides.1 < 0 { area.bottom() - h } else { area.y };
+            area = Area { x, y, w, h };
+        }
         let changed = item.area != area;
         item.area = area;
         if let Some(before) = before {
@@ -517,6 +541,43 @@ mod tests {
         editor.change(1, Change::Text("abc".into()));
         editor.undo();
         assert!(matches!(&editor.label.items[0].kind, Kind::Text { text, .. } if text == "ab"));
+    }
+
+    #[test]
+    fn something_new_is_tried_before_it_is_added() {
+        let mut editor = editor();
+        let before = editor.label.clone();
+        let mut new = editor.with_new(Kind::Qr { data: "a".into() });
+        new.label.items[1].area = Area { x: 120, y: 30, w: 60, h: 60 };
+        // Only the new one can be moved, and only when it is taken.
+        for (from, to) in [((50, 40), (60, 50)), ((150, 60), (160, 60))] {
+            new.pointer(from.0, from.1, 4);
+            new.pointer(to.0, to.1, 4);
+            new.release();
+        }
+        assert_eq!((new.selected, new.label.items[0].area.x, new.label.items[1].area.x), (Some(2), 40, 130));
+        assert!(editor.label == before);
+        editor.accept(new);
+        assert_eq!((editor.selected, editor.label.items.len()), (Some(2), 2));
+        editor.undo();
+        assert!(editor.label == before);
+        editor.select(None);
+        assert_eq!(editor.selected, None);
+    }
+
+    #[test]
+    fn a_picture_keeps_its_shape_at_the_corners() {
+        let mut editor = Editor::default();
+        editor.open(Label::new());
+        editor.add(Kind::Picture { data: "".into(), look: Look::Photo, level: 50 });
+        editor.label.items[0].area = Area { x: 40, y: 30, w: 80, h: 40 };
+        editor.pointer(40, 30, 4);
+        editor.pointer(80, 30, 4);
+        editor.release();
+        assert_eq!(editor.label.items[0].area, Area { x: 80, y: 50, w: 40, h: 20 });
+        editor.pointer(120, 60, 4);
+        editor.pointer(140, 60, 4);
+        assert_eq!(editor.label.items[0].area, Area { x: 80, y: 50, w: 60, h: 20 });
     }
 
     #[test]

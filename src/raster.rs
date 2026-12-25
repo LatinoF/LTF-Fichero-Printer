@@ -119,7 +119,7 @@ fn draw_kind(kind: &Kind, w: i32, h: i32) -> (Bitmap, Option<&'static str>) {
         }
         Kind::Qr { data } => codes::qr(data, w, h),
         Kind::Barcode { data, symbology, caption } => codes::barcode(data, *symbology, *caption, w, h),
-        Kind::Picture { data, photo, level } => match picture::draw(data, *photo, *level, w, h) {
+        Kind::Picture { data, look, level } => match picture::draw(data, *look, *level, w, h) {
             Some(bitmap) => (bitmap, None),
             None => (Bitmap::new(w, h), Some("The picture cannot be read")),
         },

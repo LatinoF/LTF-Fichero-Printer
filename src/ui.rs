@@ -14,7 +14,6 @@ use crate::{
     startup, text, window_state,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::HWND;
@@ -85,14 +84,15 @@ impl Page {
 pub enum Message {
     Nothing,
 
-    /// By the name on its button.
-    Add(&'static str),
-    /// A new picture, or another one for this item.
-    ChoosePicture(Option<u64>),
-    PictureChosen(Option<u64>, Option<Result<Arc<str>, String>>),
+    /// Opens the settings of something new, by the name on its button.
+    Make(&'static str),
+    /// Puts it on the label.
+    AddDraft,
+    CancelDraft,
+    PictureChosen(Option<Result<Kind, String>>),
     /// Files that were dragged onto the page.
     Dropped(Vec<PathBuf>),
-    PicturesDropped(Vec<Result<Arc<str>, String>>),
+    PicturesDropped(Vec<Result<Kind, String>>),
     Edit(u64, Change),
     Rename(String),
     Select(Option<u64>),
@@ -192,10 +192,18 @@ pub struct MainWindow {
     update_known: bool,
 
     editor: Editor,
+    draft: Option<Draft>,
+    /// Number of the last draft.
+    drafts: u64,
+    /// Pixels of the screen for each unit of the window.
+    screen_scale: f64,
+    /// The selected picture in every look.
+    looks: Vec<EncodedImage>,
     /// Copied with the keyboard, for this label or another one.
     copied: Option<Item>,
     /// The dots of the label, for the screen.
     preview: EncodedImage,
+    preview_pixels: i32,
     /// The label has something to print.
     has_ink: bool,
     /// What is wrong with the selected item.
@@ -219,6 +227,18 @@ pub struct MainWindow {
     confirm_reset: bool,
 }
 
+/// Something new that is not on the label yet.
+struct Draft {
+    /// The label as it would be with it.
+    editor: Editor,
+    /// The name on its button.
+    tool: &'static str,
+    /// Its first choice was made, for what has nothing to enter.
+    decided: bool,
+    /// There is something to see.
+    visible: bool,
+}
+
 /// A label on the page of all labels.
 struct Saved {
     label: Label,
@@ -238,6 +258,7 @@ fn shortcut(key: i32, control: bool, shift: bool, focused: Focused) -> Option<Me
     let writing = focused == Focused::Text;
     let step = if shift { 8 } else { 1 };
     Some(match (key, control) {
+        (0x0d, true) => Message::AddDraft,
         (0x5a, true) if shift => Message::Redo,
         (0x5a, true) => Message::Undo,
         (0x59, true) => Message::Redo,
@@ -358,16 +379,61 @@ impl MainWindow {
         }
     }
 
-    /// Draws the label again.
-    fn redraw(&mut self) {
-        let canvas = raster::draw(&self.editor.label);
-        self.has_ink = canvas.ink().is_some();
-        self.preview = EncodedImage::new(canvas.png(4));
-        self.find_problem();
+    /// What is worked on: the new item, or else the label.
+    fn active(&self) -> &Editor {
+        self.draft.as_ref().map_or(&self.editor, |draft| &draft.editor)
     }
 
-    fn find_problem(&mut self) {
-        self.item_problem = self.editor.item().and_then(raster::problem).unwrap_or_default();
+    fn active_mut(&mut self) -> &mut Editor {
+        self.draft.as_mut().map_or(&mut self.editor, |draft| &mut draft.editor)
+    }
+
+    /// What the label on the screen shows.
+    fn shown(&self) -> &Editor {
+        self.draft.as_ref().filter(|draft| draft.visible).map_or(&self.editor, |draft| &draft.editor)
+    }
+
+    /// Draws the label again.
+    fn redraw(&mut self) {
+        if let Some(draft) = &mut self.draft {
+            draft.visible = draft.decided
+                && draft.editor.item().is_some_and(|item| raster::draw_item(item).0.ink().is_some());
+        }
+        let canvas = raster::draw(&self.shown().label);
+        self.has_ink = canvas.ink().is_some();
+        self.preview_pixels = self.label_pixels();
+        self.preview = EncodedImage::new(canvas.png(self.preview_pixels));
+        self.inspect();
+    }
+
+    /// What there is to know about the selected item.
+    fn inspect(&mut self) {
+        let item = self.active().item().filter(|item| !item.kind.is_blank());
+        let problem = item.and_then(raster::problem).unwrap_or_default();
+        let looks = match item.map(|item| (&item.kind, item.area)) {
+            Some((Kind::Picture { data, level, .. }, area)) => editor_page::LOOKS
+                .iter()
+                .filter_map(|(look, _)| picture::draw(data, *look, *level, area.w, area.h))
+                .map(|dots| EncodedImage::new(dots.png(1)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.item_problem = problem;
+        self.looks = looks;
+    }
+
+    fn make(&mut self, tool: &'static str, kind: Kind) {
+        self.drafts += 1;
+        // Nothing is shown before the user has chosen.
+        let decided = !matches!(kind, Kind::Date { .. } | Kind::Shape { .. });
+        self.draft = Some(Draft { editor: self.editor.with_new(kind), tool, decided, visible: false });
+        self.page = Page::Editor;
+        self.redraw();
+    }
+
+    /// After a change of what is worked on.
+    fn active_changed(&mut self, context: &ComponentContext<Self>) {
+        if self.draft.is_some() { self.redraw() } else { self.label_changed(context) }
     }
 
     /// After every change of the label. It is saved a moment later, so not for
@@ -401,6 +467,7 @@ impl MainWindow {
 
     fn open_label(&mut self, label: Label) {
         self.save_label();
+        self.draft = None;
         self.editor.open(label);
         self.redraw();
         self.page = Page::Editor;
@@ -452,55 +519,71 @@ impl MainWindow {
         match message {
             Message::Nothing => {}
 
-            Message::Add(name) => {
+            Message::Make(name) => {
                 let style = label::Style::default();
                 let kind = match name {
-                    "Text" => Kind::Text { text: "Text".into(), style },
+                    "Text" => Kind::Text { text: String::new(), style },
                     "Date" => Kind::Date { format: label::DateFormat::DayMonthYear, days: 0, style },
-                    "Symbol" => Kind::Symbol { glyph: editor_page::SYMBOLS[0].into() },
-                    "QR code" => Kind::Qr { data: "https://".into() },
-                    "Barcode" => Kind::Barcode {
-                        data: "12345678".into(),
-                        symbology: label::Symbology::Code128,
-                        caption: true,
-                    },
+                    "Symbol" => Kind::Symbol { glyph: String::new() },
+                    "QR code" => Kind::Qr { data: String::new() },
+                    "Barcode" => {
+                        Kind::Barcode { data: String::new(), symbology: label::Symbology::Code128, caption: true }
+                    }
                     "Shape" => Kind::Shape { form: label::Form::Rounded, thickness: 3, filled: false },
-                    _ => return self.handle(Message::ChoosePicture(None), context),
+                    _ => {
+                        context.spawn_background(move |_| {
+                            let file = rfd::FileDialog::new()
+                                .set_title("Choose a picture")
+                                .add_filter("Pictures", &picture::FILES)
+                                .pick_file();
+                            Message::PictureChosen(file.map(|file| picture::open(&file)))
+                        });
+                        return;
+                    }
                 };
-                self.editor.add(kind);
-                self.label_changed(context);
+                self.make(name, kind);
             }
-            Message::ChoosePicture(item) => {
-                context.spawn_background(move |_| {
-                    let file = rfd::FileDialog::new()
-                        .set_title("Choose a picture")
-                        .add_filter("Pictures", &picture::FILES)
-                        .pick_file();
-                    Message::PictureChosen(item, file.map(|file| picture::import(&file)))
-                });
-            }
-            Message::PictureChosen(item, picture) => match (item, picture) {
-                (_, None) => {}
-                (_, Some(Err(error))) => self.status = error,
-                (Some(id), Some(Ok(data))) => self.handle(Message::Edit(id, Change::Picture(data)), context),
-                (None, Some(Ok(data))) => {
-                    self.editor.add(Kind::Picture { data, photo: true, level: 50 });
+            Message::AddDraft => {
+                if let Some(draft) = self.draft.take_if(|draft| draft.visible) {
+                    self.editor.accept(draft.editor);
                     self.label_changed(context);
                 }
-            },
+            }
+            Message::CancelDraft => {
+                self.draft = None;
+                self.redraw();
+            }
+            Message::PictureChosen(None) => {}
+            Message::PictureChosen(Some(Ok(kind))) => self.make("Picture", kind),
+            Message::PictureChosen(Some(Err(error))) => self.status = error,
             Message::Dropped(files) => {
                 context.spawn_background(move |_| {
-                    Message::PicturesDropped(files.iter().map(|file| picture::import(file)).collect())
+                    Message::PicturesDropped(files.iter().map(|file| picture::open(file)).collect())
                 });
             }
-            Message::PicturesDropped(pictures) => {
-                for picture in pictures {
-                    self.handle(Message::PictureChosen(None, Some(picture)), context);
+            Message::PicturesDropped(mut pictures) => {
+                if pictures.len() == 1 {
+                    return self.handle(Message::PictureChosen(pictures.pop()), context);
                 }
+                for picture in pictures {
+                    match picture {
+                        Ok(kind) => self.editor.add(kind),
+                        Err(error) => self.status = error,
+                    }
+                }
+                self.draft = None;
+                self.label_changed(context);
             }
             Message::Edit(id, change) => {
-                if self.editor.change(id, change) {
-                    self.label_changed(context);
+                if let Some(draft) = &mut self.draft {
+                    // Fields that are about to go can still report something.
+                    if draft.editor.selected != Some(id) {
+                        return;
+                    }
+                    draft.decided |= matches!(change, Change::Form(_) | Change::Format(_));
+                }
+                if self.active_mut().change(id, change) || self.draft.is_some() {
+                    self.active_changed(context);
                 }
             }
             Message::Rename(name) => {
@@ -508,9 +591,20 @@ impl MainWindow {
                     self.label_changed(context);
                 }
             }
+            Message::Select(None) if self.draft.is_some() => self.handle(Message::CancelDraft, context),
+            // These are for what is on the label.
+            Message::Select(_)
+            | Message::Duplicate
+            | Message::Remove(_)
+            | Message::Reorder(_)
+            | Message::Delete
+            | Message::Copy
+            | Message::Cut
+            | Message::Paste
+                if self.draft.is_some() => {}
             Message::Select(id) => {
                 self.editor.select(id);
-                self.find_problem();
+                self.inspect();
             }
             Message::Duplicate => {
                 self.editor.duplicate();
@@ -545,30 +639,33 @@ impl MainWindow {
                 }
             }
             Message::Nudge(dx, dy) => {
-                if let Some(id) = self.editor.selected {
+                if let Some(id) = self.active().selected {
                     self.handle(Message::Edit(id, Change::Move(dx, dy)), context);
                 }
             }
             Message::Undo => {
-                self.editor.undo();
-                self.label_changed(context);
+                self.active_mut().undo();
+                self.active_changed(context);
             }
             Message::Redo => {
-                self.editor.redo();
-                self.label_changed(context);
+                self.active_mut().redo();
+                self.active_changed(context);
             }
             Message::Pointer((_, x, y)) => {
+                if self.draft.as_ref().is_some_and(|draft| !draft.visible) {
+                    return;
+                }
                 if x.is_nan() {
-                    self.editor.release();
-                    self.find_problem();
+                    self.active_mut().release();
+                    self.inspect();
                     return;
                 }
                 let at = |part: f64, size: i32| (part * f64::from(size)).round() as i32;
                 let reach = self.reach();
-                if self.editor.pointer(at(x, label::WIDTH), at(y, label::HEIGHT), reach) {
-                    self.label_changed(context);
+                if self.active_mut().pointer(at(x, label::WIDTH), at(y, label::HEIGHT), reach) {
+                    self.active_changed(context);
                 } else {
-                    self.find_problem();
+                    self.inspect();
                 }
             }
             Message::NewLabel => self.open_label(Label::new()),
@@ -601,6 +698,7 @@ impl MainWindow {
                         self.labels.retain(|saved| saved.label.id != id);
                         if self.editor.label.id == id {
                             self.saving = false;
+                            self.draft = None;
                             self.editor.open(Label::new());
                             self.redraw();
                         }
@@ -659,8 +757,17 @@ impl MainWindow {
                     self.page = page;
                 }
             }
-            Message::PaneChanged(open) => self.pane_open = open,
-            Message::WindowResized(size) => self.window_width = size.width,
+            Message::PaneChanged(open) => {
+                self.pane_open = open;
+                self.redraw();
+            }
+            Message::WindowResized(size) => {
+                self.window_width = size.width;
+                self.screen_scale = window_state::scale();
+                if self.preview_pixels != self.label_pixels() {
+                    self.redraw();
+                }
+            }
             Message::ColorScheme(dark) => self.is_dark = dark,
 
             Message::State(state) => self.follow(state),
@@ -831,6 +938,11 @@ impl Component for MainWindow {
             context.spawn_background(|_| Message::Paired(bluetooth::paired()));
         }
         context.spawn_background(|_| Message::Fonts(text::fonts()));
+        context.spawn_background(|_| {
+            // Drawn before they are needed, which takes a moment.
+            editor_page::symbol_pictures();
+            Message::Nothing
+        });
         let labels: Vec<_> = library::load().into_iter().map(Saved::new).collect();
         let mut editor = Editor::default();
         editor.open(labels.first().map_or_else(Label::new, |saved| saved.label.clone()));
@@ -868,8 +980,13 @@ impl Component for MainWindow {
             background: 0,
             update_known: false,
             editor,
+            draft: None,
+            drafts: 0,
+            screen_scale: window_state::scale(),
+            looks: Vec::new(),
             copied: None,
             preview: EncodedImage::from_static(&[]),
+            preview_pixels: 0,
             has_ink: false,
             item_problem: "",
             saving: false,
@@ -1035,6 +1152,8 @@ mod tests {
             is(0x5a, true, true, focused, "redo");
             is(0x59, true, false, focused, "redo");
             is(0x5a, false, false, focused, "");
+            is(0x0d, false, false, focused, "");
+            is(0x0d, true, false, focused, "other");
         }
         is(0x2e, false, false, Focused::Text, "");
         is(0x2e, false, false, Focused::Page, "delete");
