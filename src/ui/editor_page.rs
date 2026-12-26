@@ -12,6 +12,8 @@ const PANEL: f64 = 266.0;
 const LAYERS: f64 = 196.0;
 /// Least width for three columns; with less, the layers are below the label.
 const THREE_COLUMNS: f64 = 960.0;
+/// Width inside the card with the properties: without its padding and border.
+const PANEL_CONTENT: f64 = PANEL - 34.0;
 /// Space around the label in its card.
 const AROUND: f64 = 16.0;
 
@@ -111,7 +113,7 @@ impl MainWindow {
         let header = split_row(
             page_header("Editor", &self.status),
             horizontal(
-                8.0,
+                GAP,
                 vec![
                     square_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), Message::Undo),
                     square_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), Message::Redo),
@@ -264,7 +266,7 @@ impl MainWindow {
             .value(f64::from(self.copies))
             .on_value_changed(ctx.callback(Message::Copies));
         let name = self.settings.printer.as_ref().map_or("Printer", |printer| printer.name.as_str());
-        let controls = horizontal(10.0, vec![middle("Copies").into(), copies.into(), action]);
+        let controls = horizontal(GAP, vec![middle("Copies").into(), copies.into(), action]);
         setting_with_note(name, &self.printer_note(), controls)
     }
 
@@ -274,7 +276,7 @@ impl MainWindow {
         } else {
             "Select something on the label or in the layers to change it."
         };
-        card(stack_spaced(6.0, vec![card_title("Settings"), dim(note)]))
+        card(stack_spaced(GAP, vec![card_title("Settings"), dim(note)]))
     }
 
     /// Everything on the label, the one in front first.
@@ -295,7 +297,7 @@ impl MainWindow {
             ),
         );
         if items.is_empty() {
-            return card(stack_spaced(6.0, vec![header, dim("Nothing on the label yet.")]));
+            return card(stack_spaced(GAP, vec![header, dim("Nothing on the label yet.")]));
         }
         // Nothing that can be seen already is lost by a click on a layer.
         let can_select = self.draft.as_ref().is_none_or(|draft| !draft.visible);
@@ -349,7 +351,7 @@ impl MainWindow {
         } else {
             rows
         };
-        card(stack_spaced(6.0, vec![header, rows]))
+        card(stack_spaced(GAP, vec![header, rows]))
     }
 
     /// Properties of the selected item.
@@ -360,7 +362,7 @@ impl MainWindow {
             row_button(ctx, icon, name, active, edit(change))
         };
         let toggle = |name: &str, value: bool, change: fn(bool) -> Change| {
-            split_row(middle(name).into(), switch(name, value, ctx.callback(move |value| edit(change(value)))))
+            switch_row(name, value, ctx.callback(move |value| edit(change(value))))
         };
         // A new field can be written in at once.
         let hint = if self.draft.is_some() { "focus" } else { "field" };
@@ -389,28 +391,24 @@ impl MainWindow {
         // Something new is confirmed right below its settings.
         let finish = |mut parts: Vec<(&'static str, View)>| {
             if let Some(draft) = &self.draft {
-                let action = |column: i32, icon: Icon, name: &str, main: bool, enabled: bool, message: Message| {
-                    Border::new().grid_column(column).content(
-                        Button::new()
-                            .style(accent_if(main))
-                            .is_enabled(enabled)
-                            .automation_name(name)
-                            .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .on_click(ctx.message(message))
-                            .content(horizontal(8.0, vec![small_icon(icon), middle(name).into()])),
-                    )
+                let action = |icon: Icon, name: &str, main: bool, enabled: bool, message: Message| -> View {
+                    Button::new()
+                        .style(accent_if(main))
+                        .is_enabled(enabled)
+                        .automation_name(name)
+                        .height(32.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .on_click(ctx.message(message))
+                        .content(padded(0.0, horizontal(8.0, vec![small_icon(icon), middle(name).into()])))
                 };
-                parts.push(("confirm", Grid::new()
-                    .columns([GridLength::STAR, GridLength::STAR])
-                    .column_spacing(8.0)
-                    .children((
-                        action(0, Icon::Cancel, "Cancel", false, true, Message::CancelDraft),
-                        action(1, Icon::Add, "Add", true, draft.visible, Message::AddDraft),
-                    ))));
+                parts.push(("confirm", button_row(
+                    vec![action(Icon::Cancel, "Cancel", false, true, Message::CancelDraft)],
+                    vec![action(Icon::Add, "Add", true, draft.visible, Message::AddDraft)],
+                )));
             }
             card(
                 StackPanel::new()
-                    .spacing(12.0)
+                    .spacing(GAP)
                     .keyed_children(parts.into_iter().map(|(key, part)| KeyedView::new(key.to_owned(), part))),
             )
         };
@@ -439,7 +437,7 @@ impl MainWindow {
                     let text = date_text(today(), *days, one);
                     Tile { name: text.clone(), active: decided && one == *format, change: Change::Format(one), content: middle(text).into() }
                 });
-                parts.push(("format", tile_grid(ctx, id, 2, (114.0, 34.0), None, tiles)));
+                parts.push(("format", tile_grid(ctx, id, 2, 32.0, None, tiles)));
                 if !decided {
                     return finish(parts);
                 }
@@ -487,7 +485,7 @@ impl MainWindow {
                         ],
                     ),
                 });
-                parts.push(("look", tile_grid(ctx, id, 3, (75.0, 84.0), Some(PAPER), tiles)));
+                parts.push(("look", tile_grid(ctx, id, 3, 84.0, Some(PAPER), tiles)));
                 parts.push(("level", slide(ctx, "Darkness", (0, 100), *level, move |value| edit(Change::Level(value)))));
             }
             Kind::Shape { form, thickness, filled } => {
@@ -503,7 +501,7 @@ impl MainWindow {
                     change: Change::Form(*one),
                     content: Image::new().source_data(picture.clone()).width(36.0).height(24.0).stretch(Stretch::Uniform).into(),
                 });
-                parts.push(("form", tile_grid(ctx, id, 4, (55.0, 40.0), Some(PAPER), tiles)));
+                parts.push(("form", tile_grid(ctx, id, 4, 40.0, Some(PAPER), tiles)));
                 if !decided {
                     return finish(parts);
                 }
@@ -564,10 +562,7 @@ impl MainWindow {
                     align(Icon::AlignRight, "Align right", Align::Right),
                 ],
             )),
-            ("fit", split_row(
-                middle("Fill the box").into(),
-                switch("Fill the box", style.fit, ctx.callback(move |value| edit(Change::Fit(value)))),
-            )),
+            ("fit", switch_row("Fill the box", style.fit, ctx.callback(move |value| edit(Change::Fit(value))))),
         ];
         if !style.fit {
             parts.push(("size", slide(ctx, "Size", (8, 120), style.size, move |value| edit(Change::Size(value)))));
@@ -613,10 +608,11 @@ fn tile_grid(
     ctx: &Ctx,
     id: u64,
     columns: usize,
-    (width, height): (f64, f64),
+    height: f64,
     background: Option<Color>,
     tiles: impl IntoIterator<Item = Tile>,
 ) -> View {
+    let width = (PANEL_CONTENT - GAP * (columns - 1) as f64) / columns as f64;
     let tiles: Vec<_> = tiles.into_iter().collect();
     let rows = tiles.len().div_ceil(columns);
     let tiles = tiles.into_iter().enumerate().map(|(index, tile)| {
@@ -655,9 +651,9 @@ fn tile_grid(
     });
     Grid::new()
         .columns(vec![GridLength::Auto; columns])
-        .column_spacing(4.0)
+        .column_spacing(GAP)
         .rows(vec![GridLength::Auto; rows])
-        .row_spacing(4.0)
+        .row_spacing(GAP)
         .keyed_children(tiles)
 }
 
@@ -669,5 +665,5 @@ fn symbol_grid(ctx: &Ctx, id: u64, selected: &str) -> View {
         change: Change::Glyph((*glyph).into()),
         content: Image::new().source_data(picture.clone()).width(20.0).height(20.0).stretch(Stretch::Uniform).into(),
     });
-    tile_grid(ctx, id, 7, (30.0, 30.0), Some(PAPER), tiles)
+    tile_grid(ctx, id, 7, 26.0, Some(PAPER), tiles)
 }

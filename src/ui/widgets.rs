@@ -95,8 +95,11 @@ pub fn row_button(ctx: &Ctx, icon: Icon, name: &str, active: bool, msg: Message)
     StackPanel::new().keyed_children([KeyedView::new(u64::from(active), button)])
 }
 
-/// Two groups of buttons that share the whole width, so rows with a different
-/// number of buttons still have the same edges and the same gap in the middle.
+/// Space between controls that belong together, the same across and down.
+pub const GAP: f64 = 8.0;
+
+/// Two groups of buttons that share the whole width, with the same gap between
+/// all of them, so rows with a different number of buttons are still aligned.
 pub fn button_row(left: Vec<View>, right: Vec<View>) -> View {
     let group = |column: i32, buttons: Vec<View>| {
         let columns = vec![GridLength::STAR; buttons.len()];
@@ -105,11 +108,11 @@ pub fn button_row(left: Vec<View>, right: Vec<View>) -> View {
         });
         Border::new()
             .grid_column(column)
-            .content(Grid::new().columns(columns).column_spacing(4.0).keyed_children(buttons))
+            .content(Grid::new().columns(columns).column_spacing(GAP).keyed_children(buttons))
     };
     Grid::new()
         .columns([GridLength::STAR, GridLength::STAR])
-        .column_spacing(16.0)
+        .column_spacing(GAP)
         .children((group(0, left), group(1, right)))
 }
 
@@ -493,6 +496,13 @@ pub fn switch(name: &str, value: bool, callback: Callback<bool>) -> View {
             SlotView::new(ToggleSwitchSlot::OnContent, Border::new()),
             SlotView::new(ToggleSwitchSlot::OffContent, Border::new()),
         ])
+}
+
+/// A name and its switch, as high as a button: the switch itself keeps empty
+/// space above and below.
+pub fn switch_row(name: &str, value: bool, callback: Callback<bool>) -> View {
+    let control = Border::new().margin(Thickness::new(0.0, -4.0, 0.0, -4.0)).content(switch(name, value, callback));
+    Border::new().height(32.0).content(split_row(middle(name).into(), control))
 }
 
 /// Input with its name above it.

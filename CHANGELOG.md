@@ -1,3 +1,7 @@
+## v1.1.4 - 2026-12-26
+- **Type:** patch
+- **Description:** All controls in the settings of the editor have the same gap between them, across and down, and are aligned with each other.
+
 ## v1.1.3 - 2026-12-26
 - **Type:** patch
 - **Description:** Text can be underlined, and the controls of the editor are in order: even rows of buttons in the settings, undo and redo beside New label, and Picture last.
