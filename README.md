@@ -30,7 +30,7 @@
 - **Layers**: a list of everything on the label, to select, reorder, and delete.
 - **Moving and resizing** with the mouse or the arrow keys, with undo and redo.
 - **Drag and drop**: drop pictures from Explorer onto the editor.
-- **All labels are kept**: open, copy, or print one again at any time.
+- **All labels are kept**: open, rename, copy, or print one again at any time.
 - **Direct Bluetooth printing**: up to 99 copies, with battery level, darkness, and print position. No driver, phone, or account.
 - **Fluent design**: light and dark themes, accent colors, icon libraries, and fonts.
 - **Updates** from GitHub releases.

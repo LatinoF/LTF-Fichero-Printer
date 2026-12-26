@@ -1,3 +1,7 @@
+## v1.1.5 - 2026-12-26
+- **Type:** patch
+- **Description:** New app icon, and labels can be renamed on the Labels page.
+
 ## v1.1.4 - 2026-12-26
 - **Type:** patch
 - **Description:** All controls in the settings of the editor have the same gap between them, across and down, and are aligned with each other.

@@ -17773,7 +17773,8 @@ pub struct ITextBox_Vtbl {
     SelectedText: usize,
     SetSelectedText: usize,
     SelectionLength: usize,
-    SetSelectionLength: usize,
+    pub SetSelectionLength:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> windows_core::HRESULT,
     SelectionStart: usize,
     pub SetSelectionStart:
         unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> windows_core::HRESULT,

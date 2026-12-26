@@ -5,7 +5,7 @@ This is the published crate (MIT OR Apache-2.0) with one addition for LTF Boxarr
 - `src/native/winui/interaction.rs` (new): hand cursor on clickable controls, including the buttons inside WinUI templates, and scroll viewers that can take the focus, so a click on empty space leaves a text box. A click outside of a dialog closes it.
 - `src/native/winui/mod.rs`: declares the module and calls it when a control is created.
 - `src/native/winui/grid.rs`: the automation ids `icon-field`, `overlay`, `tint-RRGGBB`, `drag-TEXT`, `scroll-KEY`, `cover-URL`, `follow-KEY`, `fonts-INDEX`, and `plain-THEME` also select a detail without a public property, see `apply_hint`.
-- `src/native/winui/bindings.rs`: the `SetIsTabStop`, `SetIsHitTestVisible`, `SetPadding`, icon `SetForeground`, `DragStarting`, `StartDragAsync`, `PointerDeviceType`, `IsXButton1Pressed`, `SetFontFamily`, `SetRequestedTheme`, `SetTextAlignment`, `SetDecodePixelWidth`, `SetDecodePixelType`, `EffectiveViewportChanged`, `IsHostVisible`, and `Name` entries are callable, and the two generic event handler boxes are visible to `interaction.rs`.
+- `src/native/winui/bindings.rs`: the `SetIsTabStop`, `SetIsHitTestVisible`, `SetPadding`, icon `SetForeground`, `DragStarting`, `StartDragAsync`, `PointerDeviceType`, `IsXButton1Pressed`, `SetFontFamily`, `SetRequestedTheme`, `SetTextAlignment`, `SetSelectionLength`, `SetDecodePixelWidth`, `SetDecodePixelType`, `EffectiveViewportChanged`, `IsHostVisible`, and `Name` entries are callable, and the two generic event handler boxes are visible to `interaction.rs`.
 - `src/element.rs` and `src/native/winui/mod.rs`: keyboard accelerators accept the A key.
 - `src/lib.rs` and `src/native/winui/mod.rs`: export `set_font`, `set_font_previews`, `start_minimized`, `on_followed`, `on_mouse_back`, `on_scroll_end`, and `on_scrolled` from `interaction.rs`.
 
@@ -19,3 +19,4 @@ To update, copy the new crate version here and repeat these changes.
 - `src/native/winui/interaction.rs`: `on_key` reports every key before the controls get it, with what has the focus, and can keep it from them. A new text in the field in use leaves the caret at its end (`caret_to_end`, called in `generated.rs`).
 - `src/native/winui/interaction.rs`: an element with the automation id `focus` gets the focus as soon as it is shown.
 - `src/native/winui/interaction.rs`: `focus_page` gives the focus to the element with the hint `scroll-KEY`.
+- `src/native/winui/interaction.rs`: the hint `rename` is `focus` with the text selected.

@@ -947,6 +947,16 @@ pub(super) fn caret_to_end(field: &ITextBox, text: &str) -> windows_core::Result
     Ok(())
 }
 
+fn select_all(field: &ITextBox) -> windows_core::Result<()> {
+    unsafe {
+        let mut text = std::ptr::null_mut();
+        (Interface::vtable(field).Text)(Interface::as_raw(field), &mut text).ok()?;
+        let text: windows_core::HSTRING = core::mem::transmute(text);
+        (Interface::vtable(field).SetSelectionStart)(Interface::as_raw(field), 0).ok()?;
+        (Interface::vtable(field).SetSelectionLength)(Interface::as_raw(field), text.len() as i32).ok()
+    }
+}
+
 thread_local! {
     static PAGE: RefCell<Option<windows_core::Weak<UIElement>>> = const { RefCell::new(None) };
 }
@@ -2156,14 +2166,18 @@ pub(super) fn apply_hint(element: &FrameworkElement, id: &str) {
         return;
     }
     match id {
-        // Has the focus as soon as it is shown.
-        "focus" => {
+        // Has the focus as soon as it is shown; `rename` with its text selected.
+        "focus" | "rename" => {
+            let all = id == "rename";
             let _ = element.cast::<IFrameworkElement>().and_then(|field| {
-                let loaded = field.Loaded(|sender, _| {
+                let loaded = field.Loaded(move |sender, _| {
                     if let Some(sender) = sender.as_ref()
                         && let Ok(field) = sender.cast::<UIElement>()
                     {
                         let _ = field.Focus(FocusState::Programmatic);
+                        if all && let Ok(field) = field.cast::<ITextBox>() {
+                            let _ = select_all(&field);
+                        }
                     }
                 })?;
                 let _ = loaded.into_token();

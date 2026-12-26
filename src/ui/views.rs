@@ -75,22 +75,34 @@ impl MainWindow {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .on_click(ctx.message(Message::OpenLabel(id.clone())))
             .content(padded(0.0, paper(&saved.picture, width, Vec::new())));
-        card(stack_spaced(
-            10.0,
-            vec![
-                open,
-                split_row(
-                    middle(title).into(),
-                    horizontal(
-                        4.0,
-                        vec![
-                            icon_button(ctx, Icon::Copy, "Duplicate", true, false, Message::DuplicateLabel(id.clone())),
-                            icon_button(ctx, Icon::Delete, "Delete", true, false, Message::DeleteLabel(id.clone())),
-                        ],
-                    ),
-                ),
-            ],
-        ))
+        // Keyed, so the field is a new one with the focus each time.
+        let bottom = match &self.renaming {
+            Some((renamed, name)) if renamed == id => {
+                let written = Label { name: String::new(), ..saved.label.clone() }.title();
+                let field = TextBox::new()
+                    .automation_name("New name")
+                    .automation_id("rename")
+                    // Hides its button to clear it, which looks like Cancel. Enter saves.
+                    .accepts_return(true)
+                    .placeholder_text(written)
+                    .text(name.as_str())
+                    .on_text_changed(ctx.callback(Message::NewName));
+                let buttons = vec![
+                    icon_button(ctx, Icon::Check, "Save name", true, false, Message::NameDone(true)),
+                    icon_button(ctx, Icon::Cancel, "Cancel", true, false, Message::NameDone(false)),
+                ];
+                KeyedView::new("rename", split_row(field.into(), horizontal(4.0, buttons)))
+            }
+            _ => {
+                let buttons = vec![
+                    icon_button(ctx, Icon::Rename, "Rename", true, false, Message::RenameLabel(id.clone())),
+                    icon_button(ctx, Icon::Copy, "Duplicate", true, false, Message::DuplicateLabel(id.clone())),
+                    icon_button(ctx, Icon::Delete, "Delete", true, false, Message::DeleteLabel(id.clone())),
+                ];
+                KeyedView::new("name", split_row(middle(title).into(), horizontal(4.0, buttons)))
+            }
+        };
+        card(stack_spaced(10.0, vec![open, StackPanel::new().keyed_children([bottom])]))
     }
 
     // ----------------------------------------------------------- Printer

@@ -43,6 +43,22 @@ fn save_to(folder: &Path, label: &Label) -> Result<(), String> {
         .map_err(|_| "Cannot save the label".into())
 }
 
+/// Saves a new name, which is no reason to come first.
+pub fn rename(label: &Label) -> Result<(), String> {
+    rename_in(&folder()?, label)
+}
+
+fn rename_in(folder: &Path, label: &Label) -> Result<(), String> {
+    let file = folder.join(format!("{}.json", label.id));
+    let changed = std::fs::metadata(&file).and_then(|data| data.modified());
+    save_to(folder, label)?;
+    if let Ok(changed) = changed {
+        // Only the order depends on it.
+        let _ = std::fs::File::options().write(true).open(&file).and_then(|file| file.set_modified(changed));
+    }
+    Ok(())
+}
+
 pub fn delete(id: &str) -> Result<(), String> {
     let file = folder()?.join(format!("{id}.json"));
     match std::fs::remove_file(file) {
@@ -54,6 +70,21 @@ pub fn delete(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_name_keeps_the_order() {
+        let folder = tempfile::tempdir().unwrap();
+        let [mut old, new] = [("a", 100), ("b", 200)].map(|(id, time)| {
+            let label = Label { id: id.into(), ..Label::new() };
+            save_to(folder.path(), &label).unwrap();
+            let file = std::fs::File::options().write(true).open(folder.path().join(format!("{id}.json"))).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time)).unwrap();
+            label
+        });
+        old.name = "Spices".into();
+        rename_in(folder.path(), &old).unwrap();
+        assert_eq!(load_from(folder.path()), [new, old]);
+    }
 
     #[test]
     fn labels_come_back_and_broken_files_stay() {

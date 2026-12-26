@@ -118,6 +118,11 @@ pub enum Message {
 
     OpenLabel(String),
     DuplicateLabel(String),
+    RenameLabel(String),
+    /// What is in the field for the new name.
+    NewName(String),
+    /// Whether to keep it.
+    NameDone(bool),
     DeleteLabel(String),
     DeleteDialogClosed(ContentDialogResult),
 
@@ -214,6 +219,8 @@ pub struct MainWindow {
     saving: bool,
     /// The label changed last comes first.
     labels: Vec<Saved>,
+    /// The label that gets a new name, and what is entered.
+    renaming: Option<(String, String)>,
     /// The label that is deleted if the user agrees.
     deleting: Option<String>,
     fonts: Vec<String>,
@@ -467,6 +474,24 @@ impl MainWindow {
         }
     }
 
+    /// Ends the renaming of a label on the page of all labels.
+    fn end_renaming(&mut self, keep: bool) {
+        let Some((id, name)) = self.renaming.take().filter(|_| keep) else { return };
+        let name = name.trim();
+        let Some(saved) = self.labels.iter_mut().find(|saved| saved.label.id == id) else { return };
+        // What is written on the label stays its name until there is another one.
+        if name == saved.label.title() {
+            return;
+        }
+        saved.label.name = name.into();
+        if library::rename(&saved.label).is_err() {
+            self.status = NO_FILE.into();
+        }
+        if self.editor.label.id == id {
+            self.editor.rename(name.into());
+        }
+    }
+
     fn open_label(&mut self, label: Label) {
         self.save_label();
         self.draft = None;
@@ -695,6 +720,16 @@ impl MainWindow {
                     self.labels.insert(0, Saved::new(copy));
                 }
             }
+            Message::RenameLabel(id) => {
+                self.renaming = self.find_label(&id).map(Label::title).map(|title| (id, title));
+            }
+            Message::NewName(name) => {
+                if let Some((_, current)) = &mut self.renaming {
+                    // Lines can only come from the clipboard.
+                    *current = name.replace(['\r', '\n'], " ");
+                }
+            }
+            Message::NameDone(keep) => self.end_renaming(keep),
             Message::DeleteLabel(id) => self.deleting = Some(id),
             Message::DeleteDialogClosed(result) => {
                 // Reported again after one of the buttons closed it.
@@ -999,6 +1034,7 @@ impl Component for MainWindow {
             item_problem: "",
             saving: false,
             labels,
+            renaming: None,
             deleting: None,
             fonts: Vec::new(),
             copies: 1,
@@ -1014,7 +1050,15 @@ impl Component for MainWindow {
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         // These remove or disable the control that was used for them.
         let leaves = |message: &Message| {
-            matches!(message, Message::Select(_) | Message::Remove(_) | Message::AddDraft | Message::CancelDraft)
+            matches!(
+                message,
+                Message::Select(_)
+                    | Message::Remove(_)
+                    | Message::AddDraft
+                    | Message::CancelDraft
+                    | Message::RenameLabel(_)
+                    | Message::NameDone(_)
+            )
         };
         if match &message {
             Message::Shortcut(message) => leaves(message),
@@ -1022,6 +1066,19 @@ impl Component for MainWindow {
             message => leaves(message),
         } {
             focus_page();
+        }
+        // Doing something else keeps the name that was entered.
+        if matches!(
+            message,
+            Message::NavSelection(_)
+                | Message::Navigate(_)
+                | Message::NewLabel
+                | Message::OpenLabel(_)
+                | Message::DuplicateLabel(_)
+                | Message::RenameLabel(_)
+                | Message::DeleteLabel(_)
+        ) {
+            self.end_renaming(true);
         }
         self.handle(message, context);
         self.expire_status(context);
@@ -1035,8 +1092,17 @@ impl Component for MainWindow {
             on_followed(context.callback(Message::Pointer));
         }
         let (editing, pressed) = (self.page == Page::Editor && self.color_pick.is_none(), context.callback(|message| message));
+        let renaming = self.page == Page::Labels && self.renaming.is_some();
         on_key(move |key, focused| {
             let held = |key| unsafe { GetKeyState(i32::from(key)) } < 0;
+            if renaming {
+                return match key {
+                    // On a button it presses that one.
+                    0x0d if focused == Focused::Text => pressed.call(Message::NameDone(true)),
+                    0x1b => pressed.call(Message::NameDone(false)),
+                    _ => false,
+                };
+            }
             // Alt Gr counts as Ctrl and Alt, and writes signs.
             if !editing || held(VK_MENU) {
                 return false;
