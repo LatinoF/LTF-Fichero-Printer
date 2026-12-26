@@ -88,6 +88,7 @@ pub struct Style {
     pub font: String,
     pub bold: bool,
     pub italic: bool,
+    pub underline: bool,
     pub align: Align,
     /// As large as its box allows, instead of `size`.
     pub fit: bool,
@@ -101,6 +102,7 @@ impl Default for Style {
             font: "Segoe UI".into(),
             bold: true,
             italic: false,
+            underline: false,
             align: Align::Center,
             fit: true,
             size: 32,

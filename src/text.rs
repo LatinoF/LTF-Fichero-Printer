@@ -118,7 +118,7 @@ impl Sheet {
                 0,
                 if style.bold { FW_BOLD } else { FW_NORMAL } as i32,
                 u32::from(style.italic),
-                0,
+                u32::from(style.underline),
                 0,
                 u32::from(DEFAULT_CHARSET),
                 u32::from(OUT_TT_PRECIS),
@@ -272,6 +272,18 @@ mod tests {
         assert!(draw("Refrigerator", &style(false, 90), 60, 40).1);
         assert!(!draw("Refrigerator", &style(true, 90), 60, 40).1);
         assert!(draw("", &style(true, 0), 60, 40).0.ink().is_none());
+    }
+
+    #[test]
+    fn underlined_text_has_a_line_and_still_fits() {
+        // No letter here goes below the line of the text.
+        let at = |underline, fit| draw("Tea", &Style { underline, ..style(fit, 40) }, 220, 90);
+        let (plain, lined) = (at(false, false).0.ink().unwrap(), at(true, false).0);
+        let ink = lined.ink().unwrap();
+        assert!(ink.h > plain.h, "{ink:?}");
+        assert!((ink.x..ink.right()).all(|x| lined.get(x, ink.bottom() - 1)));
+        let (filled, cut) = at(true, true);
+        assert!(!cut && filled.ink().unwrap().h <= 90);
     }
 
     #[test]

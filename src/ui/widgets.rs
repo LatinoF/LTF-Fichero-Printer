@@ -67,6 +67,52 @@ pub fn icon_button(ctx: &Ctx, icon: Icon, name: &str, enabled: bool, active: boo
     key_button(ctx, icon, name, "", enabled, active, msg)
 }
 
+/// Square button with only an icon that looks like the ones with a name.
+pub fn square_button(ctx: &Ctx, icon: Icon, name: &str, keys: &str, enabled: bool, msg: Message) -> View {
+    Button::new()
+        .is_enabled(enabled)
+        .automation_name(name)
+        .min_width(0.0)
+        .width(32.0)
+        .height(32.0)
+        .on_click(ctx.message(msg))
+        .content(padded(0.0, small_icon(icon)))
+        .tooltip(format!("{name} ({keys})"))
+}
+
+/// Button with only an icon in a `button_row`: name, and whether it is on.
+pub fn row_button(ctx: &Ctx, icon: Icon, name: &str, active: bool, msg: Message) -> View {
+    let button = Button::new()
+        .style(accent_if(active))
+        .automation_name(if active { format!("{name}, on") } else { name.to_owned() })
+        .min_width(0.0)
+        .height(32.0)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .on_click(ctx.message(msg))
+        .content(padded(0.0, small_icon(icon)))
+        .tooltip(name);
+    // A new one for each state, as an existing icon keeps its color.
+    StackPanel::new().keyed_children([KeyedView::new(u64::from(active), button)])
+}
+
+/// Two groups of buttons that share the whole width, so rows with a different
+/// number of buttons still have the same edges and the same gap in the middle.
+pub fn button_row(left: Vec<View>, right: Vec<View>) -> View {
+    let group = |column: i32, buttons: Vec<View>| {
+        let columns = vec![GridLength::STAR; buttons.len()];
+        let buttons = buttons.into_iter().enumerate().map(|(index, button)| {
+            KeyedView::new(index as u64, Border::new().grid_column(index as i32).content(button))
+        });
+        Border::new()
+            .grid_column(column)
+            .content(Grid::new().columns(columns).column_spacing(4.0).keyed_children(buttons))
+    };
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::STAR])
+        .column_spacing(16.0)
+        .children((group(0, left), group(1, right)))
+}
+
 /// The same with its shortcut under the pointer.
 pub fn key_button(ctx: &Ctx, icon: Icon, name: &str, keys: &str, enabled: bool, active: bool, msg: Message) -> View {
     let button = Button::new()

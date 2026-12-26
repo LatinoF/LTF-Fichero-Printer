@@ -1,3 +1,7 @@
+## v1.1.3 - 2026-12-26
+- **Type:** patch
+- **Description:** Text can be underlined, and the controls of the editor are in order: even rows of buttons in the settings, undo and redo beside New label, and Picture last.
+
 ## v1.1.2 - 2026-12-26
 - **Type:** patch
 - **Description:** New layout of the editor: layers, label, and settings have a column each, and printing has its own bar at the bottom.

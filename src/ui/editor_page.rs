@@ -107,9 +107,17 @@ impl MainWindow {
     /// Every part has its own place: what can be added, the layers, the label,
     /// the settings of one thing, and below all of it `print_bar`.
     pub(super) fn editor_page(&self, ctx: &Ctx) -> View {
+        let active = self.active();
         let header = split_row(
             page_header("Editor", &self.status),
-            command(ctx, Icon::Add, "New label", None, !self.editor.label.is_empty(), Message::NewLabel),
+            horizontal(
+                8.0,
+                vec![
+                    square_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), Message::Undo),
+                    square_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), Message::Redo),
+                    command(ctx, Icon::Add, "New label", None, !self.editor.label.is_empty(), Message::NewLabel),
+                ],
+            ),
         );
         let tools = [
             ("Text", Icon::Text, 26.0),
@@ -117,18 +125,12 @@ impl MainWindow {
             ("Symbol", Icon::Smile, 47.0),
             ("QR code", Icon::Qr, 50.0),
             ("Barcode", Icon::Barcode, 51.0),
-            ("Picture", Icon::Picture, 44.0),
             ("Shape", Icon::Shape, 39.0),
+            ("Picture", Icon::Picture, 44.0),
         ]
         .map(|(id, icon, text)| Tab { id, label: id.into(), name: format!("New {id}"), icon, text });
         let making = self.draft.as_ref().map_or("", |draft| draft.tool);
-        let word = layout::text_width(26.0);
-        let tools = tab_bar(ctx, &tools, making, self.content_width() - word - 12.0, Message::Make, self.is_dark, false);
-        let tools = Grid::new()
-            .columns([GridLength::Pixel(word), GridLength::STAR])
-            .column_spacing(12.0)
-            .children((cell(0, middle("Add")), cell(1, tools)));
-        let active = self.active();
+        let tools = tab_bar(ctx, &tools, making, self.content_width(), Message::Make, self.is_dark, false);
         let selected = active.item();
         let label = &self.editor.label.id;
         // Built anew for each item, so no field shows the value of another.
@@ -230,7 +232,7 @@ impl MainWindow {
         let paper = Border::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .content(paper(&self.preview, f64::from(WIDTH) * scale, layers));
-        let (label, active) = (&self.editor.label, self.active());
+        let label = &self.editor.label;
         let name = StackPanel::new().keyed_children([KeyedView::new(
             label.id.clone(),
             TextBox::new()
@@ -240,14 +242,7 @@ impl MainWindow {
                 .on_text_changed(ctx.callback(Message::Rename))
                 .tooltip("Name of the label"),
         )]);
-        let steps = horizontal(
-            4.0,
-            vec![
-                key_button(ctx, Icon::Undo, "Undo", "Ctrl+Z", active.can_undo(), false, Message::Undo),
-                key_button(ctx, Icon::Redo, "Redo", "Ctrl+Y", active.can_redo(), false, Message::Redo),
-            ],
-        );
-        card(stack_spaced(16.0, vec![split_row(name, steps), paper]))
+        card(stack_spaced(16.0, vec![name, paper]))
     }
 
     /// All about printing, always visible at the bottom of the window.
@@ -362,7 +357,7 @@ impl MainWindow {
         let id = item.id;
         let edit = move |change: Change| Message::Edit(id, change);
         let on = |icon: Icon, name: &str, active: bool, change: Change| {
-            icon_button(ctx, icon, name, true, active, edit(change))
+            row_button(ctx, icon, name, active, edit(change))
         };
         let toggle = |name: &str, value: bool, change: fn(bool) -> Change| {
             split_row(middle(name).into(), switch(name, value, ctx.callback(move |value| edit(change(value)))))
@@ -520,13 +515,14 @@ impl MainWindow {
                 }
             }
         }
-        parts.push(("place", horizontal(
-            4.0,
+        parts.push(("place", button_row(
             vec![
                 on(Icon::Rotate, "Rotate", false, Change::Turn),
+                on(Icon::Invert, "White on black", item.inverted, Change::Invert),
+            ],
+            vec![
                 on(Icon::CenterAcross, "Center across", false, Change::CenterAcross),
                 on(Icon::CenterDown, "Center down", false, Change::CenterDown),
-                on(Icon::Invert, "White on black", item.inverted, Change::Invert),
             ],
         )));
         finish(parts)
@@ -536,7 +532,7 @@ impl MainWindow {
     fn style_parts(&self, ctx: &Ctx, id: u64, style: &Style) -> Vec<(&'static str, View)> {
         let edit = move |change: Change| Message::Edit(id, change);
         let on = |icon: Icon, name: &str, active: bool, change: Change| {
-            icon_button(ctx, icon, name, true, active, edit(change))
+            row_button(ctx, icon, name, active, edit(change))
         };
         let fonts = self.fonts.clone();
         let font = StackPanel::new().keyed_children([KeyedView::new(
@@ -556,12 +552,13 @@ impl MainWindow {
         let align = |icon: Icon, name: &str, align: Align| on(icon, name, style.align == align, Change::Align(align));
         let mut parts = vec![
             ("font", font),
-            ("style", horizontal(
-                4.0,
+            ("style", button_row(
                 vec![
                     on(Icon::Bold, "Bold", style.bold, Change::Bold(!style.bold)),
                     on(Icon::Italic, "Italic", style.italic, Change::Italic(!style.italic)),
-                    Border::new().width(12.0).content(View::empty()),
+                    on(Icon::Underline, "Underline", style.underline, Change::Underline(!style.underline)),
+                ],
+                vec![
                     align(Icon::AlignLeft, "Align left", Align::Left),
                     align(Icon::AlignCenter, "Center", Align::Center),
                     align(Icon::AlignRight, "Align right", Align::Right),
